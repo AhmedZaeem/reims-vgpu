@@ -1,5 +1,107 @@
 # reims-vgpu
 
+> # ⚠️⚠️⚠️ WARNING: THIS FORK WAS EDITED WITH AI ⚠️⚠️⚠️
+>
+> ## USE IT AT YOUR OWN DISCRETION AND AT YOUR OWN RISK.
+>
+> This is **not** the upstream project. It is a fork of
+> [steelbrain/reims-vgpu](https://github.com/steelbrain/reims-vgpu) whose changes were **written,
+> debugged and measured by AI coding agents (Claude)**, directed by one user who wanted a usable
+> macOS VM for iOS development on a Linux laptop. The upstream maintainers have not reviewed any of
+> it.
+>
+> **It was built and tested on exactly one machine:** a Dell Precision 7760 with an
+> **NVIDIA RTX A5000 Laptop GPU (16 GB)**, an Intel Xeon W-11955M, 62 GB of RAM, Arch Linux
+> (kernel 6.18 LTS, Hyprland), running an **x86-64 macOS 26 Tahoe** guest. Nothing in this fork
+> was run on a Mac, on an AMD or Intel GPU, on another distribution, or with an arm64 guest.
+> Several of the changes are NVIDIA-specific (`VK_NV_optical_flow`, NVIDIA Image Scaling).
+>
+> **What was and was not checked.** The changed crates' unit tests, clippy and rustfmt pass, and
+> every change was measured in real VM boots on the machine above. Upstream's merge gate, `cargo
+> xtask check` and the behaviour-lock suite (`make test`), was **not** run on this tree, and the
+> macOS (Metal) side was not built at all. Expect rough edges.
+>
+> If you want something reliable, use the upstream project. If you try this fork, read the
+> [changes](#what-this-fork-changes) and [how to build it](#building-this-fork) first.
+
+## What this fork changes
+
+Everything below is on the branch `steelbrain/rtx-a5000-ai-edits`, in one commit over upstream
+`9791814`, plus the companion fork [AhmedZaeem/metal2vulkan](https://github.com/AhmedZaeem/metal2vulkan)
+(branch `local/integ-ab`, 39 commits over upstream `0dfdbcd59d`) that it builds on.
+
+**Library, Linux / Vulkan platform**
+
+- Guest memory page-in through staged, held ranges, in three levels
+  (`REIMS_VGPU_PAGEIN_HOST_COPY=0|1|2`; 0 is the default, and typing latency measured the same at 0
+  and 2). A held range starts at the host page's offset, so a buffer that begins inside a page keeps
+  its number instead of being placed anew (`crates/*/src/.../page_in.rs`).
+- A cheaper dirty-page harvest (the KVM dirty-ring and shadow copies), and shared surface textures
+  between the guest's surfaces and the host's (`REIMS_VGPU_SHARE_SURFACE_TEXTURES=1`, used daily).
+- A deeper isolated-task queue, lock hints on Linux (`os/linux/lock_hints.rs`), and changes in the
+  isolated tasks' exec, handshake, paging and service paths.
+- Trace and statistics lines for measurement (`REIMS_VGPU_TRACE=<file>`, `REIMS_VGPU_STATS=1`).
+
+**The display's window on Linux** (`crates/reims-vgpu-window`, `crates/reims-vgpu-vulkan/src/swapchain/`)
+
+- **Smooth motion (frame generation)**: `REIMS_VGPU_WINDOW_SMOOTH=interpolate` or `extrapolate`,
+  toggled live with `Ctrl+Alt+M`. Frames between (or beyond) the guest's presents are synthesised
+  from the motion `VK_NV_optical_flow` measures between the last two real frames. A gate generates
+  only while the picture moves, never across a scene cut, and never for 300 ms after a key press,
+  so typing and text are always exactly the guest's. Measured on an iPhone SE simulator: the guest
+  at ~50 presents/s, the window at ~74, ~62 generated per second, with no loss of guest rate.
+  Interpolation shows animations one guest frame late (~20 ms); extrapolation has no delay but was
+  not measured with a visible window yet.
+  - Found and fixed on the way: the optical-flow accelerator writes arbitrary vectors (tens of
+    pixels, no forward/backward agreement) for cells with no texture, at every performance level,
+    even for two identical frames. The luma pass now records which cells changed, and unchanged
+    cells count as still. There is a GPU test for it
+    (`the_flow_reads_a_moved_region_and_a_still_background`).
+- **NVIDIA Image Scaling (NIS) and integer scaling** of a low-resolution guest mode into the window
+  (`vendor/nis`, NVIDIA's MIT-licensed headers, compiled from GLSL to SPIR-V at build time by
+  `naga`).
+- The window's feature register (`crates/reims-vgpu-window/features.md`) lists the additions.
+
+**metal2vulkan (the companion fork)**
+
+- Render targets and buffers over host pages in place on NVIDIA discrete GPUs; device-local
+  "homes" shared among textures over the same guest bytes, kept a while after their last texture
+  goes (an "afterlife" tuned by the environment); dirty-log publication without blocking the
+  scheduler; new command queues spread over the fewest-loaded `VkQueue`s, and idle queues moved
+  off a shared one; an optical-flow queue when the consumer asks for one; a threadgroup past an
+  axis's workgroup limit run on a flat-local variant; sampler fixes for Java2D's mask fill;
+  `M2V_LINEAR_RENDER_TARGETS=0` to switch linear render targets off (used daily).
+
+**Not in this repository, but part of the setup**
+
+- Guest-side scripts that turn off ~60 unused macOS per-user agents (Siri, Photos analysis,
+  Weather, News, Tips, Game Center, etc.), replace the aerial wallpaper (which decodes video on the
+  CPU in a VM) with a solid colour and disable the screen saver. They roughly doubled the
+  simulator's frame rate on this machine but are not shipped here.
+- The daily environment used: `M2V_LINEAR_RENDER_TARGETS=0 REIMS_VGPU_SHARE_SURFACE_TEXTURES=1
+  REIMS_VGPU_STATS=1 REIMS_VGPU_WINDOW_SMOOTH=interpolate`, set with `reims-ctl set <vm> --env`.
+
+**Known problems**
+
+- The iPhone 17 Pro simulator (3x, 1206x2622) stays heavy: 4–30 presents/s depending on load,
+  against ~50 for the iPhone SE. The cause is the bytes crossing PCIe for its large surfaces, and
+  it was not solved.
+- Extrapolation mode is fixed in code (it never scheduled a refresh after a real frame) but was not
+  re-measured with the window visible.
+- Any check listed above as not run.
+
+## Building this fork
+
+`Cargo.toml` patches `metal2vulkan` to a **sibling checkout**: clone
+[AhmedZaeem/metal2vulkan](https://github.com/AhmedZaeem/metal2vulkan) at branch `local/integ-ab`
+into `../metal2vulkan-integ` next to this repository, then build as upstream describes below.
+`crates/reims-vgpu-vulkan/vendor/nis` carries NVIDIA's Image Scaling SDK headers under the MIT
+licence (`licence.txt` there). Everything else is as upstream.
+
+---
+
+*The upstream README follows.*
+
 [![License: GPL-2.0-or-later OR LGPL-3.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later%20OR%20LGPL--3.0--or--later-blue.svg)](LICENSE) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/D2AM9mrDgs)
 
 > **Beta.** reims-vgpu has largely stabilized. We're now working through differences between
