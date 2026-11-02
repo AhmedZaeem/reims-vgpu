@@ -48,6 +48,14 @@ const ROOT_PLACEMENT_LIST_OFFSET: u64 =
 const ROOT_PLACEMENT_LIST_LENGTH: u64 =
     num::const_u64(std::mem::offset_of!(TaskRoot2, placement_list_length));
 
+/// The uncompleted command buffers a task's command queue holds: deviates from Metal's default 64
+/// for the user's local build; guest-invisible. An exec makes its command buffer on the FIFO
+/// thread, which at the limit blocks until one of the task's completes, and every task's commands
+/// on that FIFO wait with it: under the iOS Simulator's load (a macOS guest, RTX A5000 Laptop,
+/// NVIDIA 615.78.08) its task held 64 and blocked FIFO 1 up to 176 ms. The guest's own throttle
+/// (its stamps) still bounds how far a task runs ahead; the paging queue keeps Metal's 64.
+const TASK_QUEUE_COMMAND_BUFFERS: usize = 512;
+
 impl<P: Platform> GpuTask<P> {
     /// Sets the task up: the device, the features, the memory map (a copy of the device's;
     /// `None` is nil), the length, the task root and
@@ -152,15 +160,26 @@ impl<P: Platform> GpuTask<P> {
                 }
             }
         };
+        // Deviates from Metal's default 64 for the user's local build; guest-invisible
+        // ([`TASK_QUEUE_COMMAND_BUFFERS`]).
         let command_queue = match &device {
-            Some(d) => d.new_command_queue(),
+            Some(d) => {
+                d.new_command_queue_with_max_command_buffer_count(TASK_QUEUE_COMMAND_BUFFERS)
+            }
             None => None,
         };
-        *self.command_queue.lock() = command_queue;
         let paging_queue = match &device {
             Some(d) => d.new_command_queue(),
             None => None,
         };
+        // With the trace on, each queue is labelled with the guest's task id, so the trace's and
+        // the timing lines' command buffers name their task (diagnostics: labels are free).
+        if crate::trace::on() {
+            use crate::platform::command::CommandQueue as _;
+            crate::nil_send!(command_queue, set_label(&format!("task{task_id}")));
+            crate::nil_send!(paging_queue, set_label(&format!("task{task_id} paging")));
+        }
+        *self.command_queue.lock() = command_queue;
         let paging_event = match &device {
             Some(d) => d.new_event(OnFault::Die)?,
             None => None,

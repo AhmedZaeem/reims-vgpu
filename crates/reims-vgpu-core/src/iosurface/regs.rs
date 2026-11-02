@@ -39,8 +39,21 @@ pub(super) const REG_RING_RD_COUNTER: u64 = 0x1020;
 pub(super) const REG_FEATURES: u64 = 0x1028;
 /// The descriptor form (bit 0: the second form).
 pub(super) const REG_DESC_ENABLE: u64 = 0x1030;
+/// Write-only, ours (no Apple driver writes it): once lock hints are on, a write has the
+/// platform write what it kept of the GPU's writes into every lock-hinted surface's memory, and
+/// returns once it is there ([`IoSurfaces::synchronize_lock_hinted`](crate::platform::os::surface::IoSurfaces::synchronize_lock_hinted)). The value is reserved: 0
+/// names every surface. The guest's lock writes it after its wait for the GPU's writes to the
+/// surface, so every command that wrote it ran. Reads 0; where lock hints are not offered, it is
+/// an offset that names no register, as before them (all ones, writes ignored).
+pub(super) const REG_SYNC: u64 = 0x1038;
+/// Ours: bit 0 written as 1, where [`REG_FEATURES`] offers bit 1, turns lock hints on for good
+/// ([`IoSurfaces::enable_lock_hints`](crate::platform::os::surface::IoSurfaces::enable_lock_hints)). Reads what it holds; where lock hints are
+/// not offered, an offset that names no register, as [`REG_SYNC`] is.
+pub(super) const REG_LOCK_HINTS: u64 = 0x1040;
+/// [`REG_FEATURES`]'s bit 1: lock hints ([`REG_SYNC`], [`REG_LOCK_HINTS`]).
+pub(super) const FEATURE_LOCK_HINTS: u64 = 1 << 1;
 
-/// The six registers.
+/// The seven registers.
 pub(super) struct Registers {
     /// [`REG_RING_BASE`].
     pub(super) ring_base: AtomicU64,
@@ -54,6 +67,8 @@ pub(super) struct Registers {
     pub(super) ring_rd_counter: AtomicU64,
     /// [`REG_DESC_ENABLE`].
     pub(super) desc_enable: AtomicU64,
+    /// [`REG_LOCK_HINTS`].
+    pub(super) lock_hints: AtomicU64,
 }
 
 impl Registers {
@@ -66,6 +81,7 @@ impl Registers {
             ring_wr_counter: AtomicU64::new(0),
             ring_rd_counter: AtomicU64::new(0),
             desc_enable: AtomicU64::new(0),
+            lock_hints: AtomicU64::new(0),
         }
     }
 
@@ -76,7 +92,8 @@ impl Registers {
             .field("reg_descriptor_base", &self.descriptor_base)
             .field("reg_ring_wr_counter", &self.ring_wr_counter)
             .field("reg_ring_rd_counter", &self.ring_rd_counter)
-            .field("reg_desc_enable", &self.desc_enable);
+            .field("reg_desc_enable", &self.desc_enable)
+            .field("reg_lock_hints", &self.lock_hints);
     }
 }
 
@@ -93,6 +110,10 @@ impl<P: Platform> HostDeviceCore<P> {
             REG_RING_RD_COUNTER => r.ring_rd_counter.load(Ordering::SeqCst),
             REG_FEATURES => self.features_offered(),
             REG_DESC_ENABLE => r.desc_enable.load(Ordering::SeqCst),
+            // Read as an offset that names no register where lock hints are not offered.
+            REG_SYNC | REG_LOCK_HINTS if !self.offers_lock_hints() => u64::MAX,
+            REG_SYNC => 0,
+            REG_LOCK_HINTS => r.lock_hints.load(Ordering::SeqCst),
             _ => u64::MAX,
         }
     }
@@ -130,14 +151,42 @@ impl<P: Platform> HostDeviceCore<P> {
             REG_DESC_ENABLE => {
                 self.on_queue(move |this, st| this.set_descriptor_enable(st, value));
             }
+            REG_SYNC if self.lock_hints() => {
+                self.on_queue(move |this, st| this.synchronize(st, value));
+            }
+            REG_LOCK_HINTS if value & 1 != 0 && self.offers_lock_hints() => {
+                self.on_queue(|this, _| this.enable_lock_hints());
+            }
             _ => {}
         }
     }
 
     /// The features [`REG_FEATURES`] reads: bit 0, the second descriptor form, only where it
-    /// leaves no mapping id without a descriptor ([`second_form_holds_every_id`]).
+    /// leaves no mapping id without a descriptor ([`second_form_holds_every_id`]); bit 1, lock
+    /// hints, where the platform offers them ([`IoSurfaces::offers_lock_hints`](crate::platform::os::surface::IoSurfaces::offers_lock_hints)).
     pub(super) fn features_offered(&self) -> u64 {
-        u64::from(second_form_holds_every_id(self.page_size()))
+        let hints = match self.offers_lock_hints() {
+            true => FEATURE_LOCK_HINTS,
+            false => 0,
+        };
+        u64::from(second_form_holds_every_id(self.page_size())) | hints
+    }
+
+    /// Whether the platform offers lock hints ([`REG_FEATURES`]'s bit 1).
+    fn offers_lock_hints(&self) -> bool {
+        self.platform.surfaces().offers_lock_hints()
+    }
+
+    /// Lock hints on, once: the platform is told the first time.
+    fn enable_lock_hints(&self) {
+        if self.regs.lock_hints.swap(1, Ordering::SeqCst) == 0 {
+            self.platform.surfaces().enable_lock_hints();
+        }
+    }
+
+    /// Whether the guest turned lock hints on ([`REG_LOCK_HINTS`]).
+    pub(super) fn lock_hints(&self) -> bool {
+        self.regs.lock_hints.load(Ordering::SeqCst) != 0
     }
 
     /// Runs `f` on the device's queue over its state, waiting for it.
@@ -300,8 +349,9 @@ mod tests {
         use super::*;
 
         /// Every offset; 0x1028 reads the features offered (the second form on 16 KiB pages,
-        /// none on 4 KiB ones) and ignores writes; other offsets read all ones. The registers
-        /// are 64 bits wide (testing.md 7.3).
+        /// none on 4 KiB ones, no lock hints from a platform that offers none) and ignores
+        /// writes; other offsets read all ones, 0x1038 and 0x1040 among them where lock hints
+        /// are not offered. The registers are 64 bits wide (testing.md 7.3).
         #[test]
         fn register_file() {
             let r = rig();
@@ -311,14 +361,45 @@ mod tests {
             assert_eq!(r.dev.mmio_read(REG_FEATURES), offered);
             r.dev.mmio_write(REG_FEATURES, 7);
             assert_eq!(r.dev.mmio_read(REG_FEATURES), offered);
-            for off in [0, 0x1004, 0x1038, 0xfff, u64::MAX] {
+            for off in [0, 0x1004, 0x1038, 0x1040, 0x1048, 0xfff, u64::MAX] {
                 r.dev.mmio_write(off, 9);
                 assert_eq!(r.dev.mmio_read(off), u64::MAX);
             }
+            r.dev.mmio_write(REG_LOCK_HINTS, 1);
+            assert_eq!(r.dev.mmio_read(REG_LOCK_HINTS), u64::MAX);
+            assert!(r.p.call_log().calls_to("enableLockHints").is_empty());
+            assert!(r.p.call_log().calls_to("synchronizeLockHinted").is_empty());
             r.dev.mmio_write(REG_DESC_ENABLE, 0xff);
             assert_eq!(r.dev.mmio_read(REG_DESC_ENABLE), 1);
             r.dev.mmio_write(REG_DESCRIPTOR_BASE, TABLE);
             assert_eq!(r.dev.mmio_read(REG_DESCRIPTOR_BASE), TABLE);
+        }
+
+        /// Where the platform offers lock hints, 0x1028's bit 1 says so; a write of bit 0 to
+        /// 0x1040 turns them on once (the platform told once, a write of 0 not turning them
+        /// off), and from then on each write of 0x1038 has the platform synchronize every
+        /// lock-hinted surface, on the device's queue, before the write returns.
+        #[test]
+        fn lock_hints() {
+            let r = rig();
+            let world = r.p.world();
+            world.lock_hints_offered.store(true, Ordering::SeqCst);
+            let second = u64::from(PAGE == 0x4000);
+            assert_eq!(r.dev.mmio_read(REG_FEATURES), second | FEATURE_LOCK_HINTS);
+            assert_eq!(r.dev.mmio_read(REG_SYNC), 0);
+            assert_eq!(r.dev.mmio_read(REG_LOCK_HINTS), 0);
+            r.dev.mmio_write(REG_SYNC, 0);
+            assert!(r.p.call_log().calls_to("synchronizeLockHinted").is_empty());
+            r.dev.mmio_write(REG_LOCK_HINTS, 2);
+            assert_eq!(r.dev.mmio_read(REG_LOCK_HINTS), 0);
+            r.dev.mmio_write(REG_LOCK_HINTS, 1);
+            r.dev.mmio_write(REG_LOCK_HINTS, 0);
+            r.dev.mmio_write(REG_LOCK_HINTS, 1);
+            assert_eq!(r.dev.mmio_read(REG_LOCK_HINTS), 1);
+            assert_eq!(r.p.call_log().calls_to("enableLockHints").len(), 1);
+            r.dev.mmio_write(REG_SYNC, 0);
+            r.dev.mmio_write(REG_SYNC, 0x1234_5000);
+            assert_eq!(r.p.call_log().calls_to("synchronizeLockHinted").len(), 2);
         }
 
         /// 0x1020 is stored only while no ring is mapped.

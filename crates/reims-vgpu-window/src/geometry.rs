@@ -12,6 +12,7 @@
 //! the one drawn there.
 
 use crate::config::{BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE};
+use crate::env::Scaling;
 use crate::handle::PixelRect;
 
 /// A rectangle in points, y down.
@@ -51,6 +52,12 @@ pub struct Layout {
     /// The image, in the drawable's pixels: inside the drawable, and inside the insets unless
     /// they leave no room.
     pub pixels: PixelRect,
+    /// How the image is scaled from the guest's mode, and the mode, where it is not filtered
+    /// linearly: [`Scaling::Integer`] for a whole multiple drawn unfiltered, [`Scaling::Nis`] for
+    /// a fit of 1 to 2 times on each axis ([`layout_with`]); `None` for the linear fit.
+    pub scaled: Option<(Scaling, (u16, u16))>,
+    /// The guest's mode the image is of, once the guest set one.
+    pub guest: Option<(u16, u16)>,
 }
 
 /// `value` where it is finite and not below 0, else 0.
@@ -90,6 +97,21 @@ fn as_f64(pixels: u64) -> f64 {
 /// where the insets leave no room it is fitted into the whole drawable. With no guest mode yet
 /// (or an empty one) the image is that whole area.
 pub fn layout(bounds: (f64, f64), scale: f64, insets: Insets, guest: Option<(u16, u16)>) -> Layout {
+    layout_with(bounds, scale, insets, guest, Scaling::Linear)
+}
+
+/// [`layout`], scaling the guest's mode as `scaling` says: with [`Scaling::Integer`], the image is
+/// the largest whole multiple of the mode that fits where [`layout`] fits it, centred on whole
+/// pixels ([`integer_fit`]); where not even one fits, it is fitted as by [`layout`]. With
+/// [`Scaling::Nis`], the image is fitted as by [`layout`], and scaled by NIS where that fit is 1
+/// to 2 times the mode on each axis ([`nis_scales`]). [`Layout::scaled`] says which, with the mode.
+pub fn layout_with(
+    bounds: (f64, f64),
+    scale: f64,
+    insets: Insets,
+    guest: Option<(u16, u16)>,
+    scaling: Scaling,
+) -> Layout {
     let scale = valid_scale(scale);
     let drawable = (
         to_pixels(bounds.0, scale).max(1),
@@ -117,11 +139,23 @@ pub fn layout(bounds: (f64, f64), scale: f64, insets: Insets, guest: Option<(u16
             height: inset_height,
         }
     };
-    let pixels = match guest {
-        Some((w, h)) if w > 0 && h > 0 => fit(area, (w, h)),
+    let integer = match (guest, scaling) {
+        (Some(mode), Scaling::Integer) => integer_fit(area, mode).map(|rect| (rect, mode)),
+        _ => None,
+    };
+    let pixels = match (integer, guest) {
+        (Some((rect, _)), _) => rect,
+        (None, Some((w, h))) if w > 0 && h > 0 => fit(area, (w, h)),
         _ => area,
     };
+    let scaled = match (integer, guest, scaling) {
+        (Some((_, mode)), _, _) => Some((Scaling::Integer, mode)),
+        (None, Some(mode), Scaling::Nis) if nis_scales(pixels, mode) => Some((Scaling::Nis, mode)),
+        _ => None,
+    };
     Layout {
+        scaled,
+        guest: guest.filter(|&(w, h)| w > 0 && h > 0),
         drawable,
         image: Rect {
             x: as_f64(pixels.x) / scale,
@@ -131,6 +165,37 @@ pub fn layout(bounds: (f64, f64), scale: f64, insets: Insets, guest: Option<(u16
         },
         pixels,
     }
+}
+
+/// Whether an image of `pixels` is 1 to 2 times `guest` on each axis: the ratios NVIDIA Image
+/// Scaling scales by.
+pub fn nis_scales(pixels: PixelRect, guest: (u16, u16)) -> bool {
+    let (gw, gh) = (u64::from(guest.0), u64::from(guest.1));
+    gw > 0
+        && gh > 0
+        && (gw..=gw.saturating_mul(2)).contains(&pixels.width)
+        && (gh..=gh.saturating_mul(2)).contains(&pixels.height)
+}
+
+/// `guest` at the largest whole scale `area` holds, centred (to within half a pixel), each guest
+/// pixel a block of that many pixels a side; `None` for an empty mode, or where `area` holds not
+/// even the mode at its own size.
+pub fn integer_fit(area: PixelRect, guest: (u16, u16)) -> Option<PixelRect> {
+    let (gw, gh) = (u64::from(guest.0), u64::from(guest.1));
+    if gw == 0 || gh == 0 {
+        return None;
+    }
+    let times = (area.width / gw).min(area.height / gh);
+    if times == 0 {
+        return None;
+    }
+    let (width, height) = (gw * times, gh * times);
+    Some(PixelRect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    })
 }
 
 /// The largest rectangle of `guest`'s ratio in `area`, on whole pixels, centred (to within half
@@ -749,5 +814,136 @@ mod tests {
         assert_eq!(cursor_size((16, 8), (40, 40), 2.0).hot_spot, (30.0, 14.0));
         // An empty mode draws at a point per pixel.
         assert_eq!(cursor_points_per_pixel(image, (0, 0)), 1.0);
+    }
+
+    /// A mode the screen holds a whole number of times fills it at that scale: 1280x720 twice on
+    /// 2560x1440, each guest pixel a 2x2 block.
+    #[test]
+    fn integer_scaling_fills_a_whole_multiple() {
+        let l = layout_with(
+            (2560.0, 1440.0),
+            1.0,
+            Insets::default(),
+            Some((1280, 720)),
+            Scaling::Integer,
+        );
+        assert_eq!(
+            l.pixels,
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }
+        );
+        assert_eq!(l.scaled, Some((Scaling::Integer, (1280, 720))));
+    }
+
+    /// Otherwise the largest whole multiple, centred between bars: 1280x720 twice on 2560x1600,
+    /// 1920x1080 once on 2560x1440.
+    #[test]
+    fn integer_scaling_centres_the_largest_whole_multiple() {
+        let l = layout_with(
+            (2560.0, 1600.0),
+            1.0,
+            Insets::default(),
+            Some((1280, 720)),
+            Scaling::Integer,
+        );
+        assert_eq!(
+            l.pixels,
+            PixelRect {
+                x: 0,
+                y: 80,
+                width: 2560,
+                height: 1440
+            }
+        );
+        let l = layout_with(
+            (2560.0, 1440.0),
+            1.0,
+            Insets::default(),
+            Some((1920, 1080)),
+            Scaling::Integer,
+        );
+        assert_eq!(
+            l.pixels,
+            PixelRect {
+                x: 320,
+                y: 180,
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(l.scaled, Some((Scaling::Integer, (1920, 1080))));
+    }
+
+    /// A mode larger than the window is fitted as with linear scaling, filtered; linear scaling
+    /// names no mode.
+    #[test]
+    fn integer_scaling_fits_a_mode_larger_than_the_window() {
+        let integer = layout_with(
+            (1280.0, 720.0),
+            1.0,
+            Insets::default(),
+            Some((2560, 1440)),
+            Scaling::Integer,
+        );
+        let linear = layout((1280.0, 720.0), 1.0, Insets::default(), Some((2560, 1440)));
+        assert_eq!((integer.pixels, integer.scaled), (linear.pixels, None));
+        assert_eq!(linear.scaled, None);
+        assert_eq!(
+            integer_fit(
+                PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10
+                },
+                (0, 5)
+            ),
+            None
+        );
+    }
+
+    /// NIS fits as linear scaling does, and scales where the fit is 1 to 2 times the mode: a
+    /// 1920x1080 guest on 2560x1440 (1.33x), not a 1280x720 one on 3840x2160 (3x).
+    #[test]
+    fn nis_scales_a_fit_of_one_to_two_times() {
+        let bounds = |w, h| (f64::from(w), f64::from(h));
+        let l = layout_with(
+            bounds(2560, 1440),
+            1.0,
+            Insets::default(),
+            Some((1920, 1080)),
+            Scaling::Nis,
+        );
+        let linear = layout(
+            bounds(2560, 1440),
+            1.0,
+            Insets::default(),
+            Some((1920, 1080)),
+        );
+        assert_eq!(
+            (l.pixels, l.scaled),
+            (linear.pixels, Some((Scaling::Nis, (1920, 1080))))
+        );
+        let far = layout_with(
+            bounds(3840, 2160),
+            1.0,
+            Insets::default(),
+            Some((1280, 720)),
+            Scaling::Nis,
+        );
+        assert_eq!(far.scaled, None);
+        assert!(!nis_scales(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100
+            },
+            (0, 50)
+        ));
     }
 }

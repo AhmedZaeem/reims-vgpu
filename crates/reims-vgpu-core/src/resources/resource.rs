@@ -32,6 +32,7 @@ use crate::resources::heap::detach::DetachHeapResource;
 use crate::resources::heap::legacy::LegacyHeapResource;
 use crate::resources::host::ResourceHost;
 use crate::resources::icb::IcbResource;
+use crate::resources::page_in::HostRoute;
 use crate::resources::texture::TextureResource;
 use crate::resources::texture::backing::BackingResource;
 use crate::resources::texture::mapper::MapperRefTextureResource;
@@ -181,6 +182,19 @@ pub trait ResourceClass<P: Platform>: Send + Sync {
     ) -> RaiseResult<()> {
         let _ = encoder;
         this.unrecognized(Op::Prepare)
+    }
+    /// [`prepare_in_encoder`](Self::prepare_in_encoder) by an exec's page-in `route`
+    /// ([`crate::resources::page_in`]): a kind without a page-in copied on the CPU takes today's
+    /// path.
+    fn prepare_in_encoder_routed(
+        &self,
+        hold: Hold<'_>,
+        this: &Resource<P>,
+        encoder: Option<&P::BlitEncoder>,
+        route: &mut HostRoute,
+    ) -> RaiseResult<()> {
+        let _ = route;
+        self.prepare_in_encoder(hold, this, encoder)
     }
     /// Host to guest through a blit encoder (`None` as for a prepare).
     fn synchronize_in_encoder(
@@ -368,6 +382,17 @@ impl<P: Platform> Resource<P> {
         encoder: Option<&P::BlitEncoder>,
     ) -> RaiseResult<()> {
         self.class().prepare_in_encoder(hold, self, encoder)
+    }
+    /// [`prepare_in_encoder`](Self::prepare_in_encoder) by an exec's page-in `route`
+    /// ([`crate::resources::page_in`]).
+    pub fn prepare_in_encoder_routed(
+        &self,
+        hold: Hold<'_>,
+        encoder: Option<&P::BlitEncoder>,
+        route: &mut HostRoute,
+    ) -> RaiseResult<()> {
+        self.class()
+            .prepare_in_encoder_routed(hold, self, encoder, route)
     }
     /// Host to guest through a blit encoder (`None` as for a prepare).
     pub fn synchronize_in_encoder(

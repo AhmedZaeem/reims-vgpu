@@ -244,6 +244,11 @@ impl Surface {
     }
 
     /// The guest presented a frame: it is drawn.
+    pub(crate) fn request_frame(&self) {
+        self.request_draw();
+    }
+
+    /// Something changed in the frame: it is drawn.
     pub(crate) fn request_draw(&self) {
         self.update(|s| s.dirty = true);
     }

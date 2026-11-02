@@ -392,3 +392,93 @@ fn ranges_sharing_a_chunk() {
     );
     assert_eq!(changed(&log, &imp, s), vec![0x10_0000..0x18_0000]);
 }
+
+/// End stamps exactly the written pages, over more granules than it stamps in one batch and in a
+/// granule split between two ranges of RAM that share its chunk.
+#[test]
+fn end_stamps_exactly_the_written_pages_of_many_granules() {
+    const G: u64 = GRANULE;
+    let in_ram = |p: u64| !(40 * 64 + 8..40 * 64 + 40).contains(&p);
+    let log = DirtyLog::new(
+        &[0..40 * G + 8 * P, 40 * G + 40 * P..80 * G],
+        Box::new(|| {}),
+    );
+    log.watch(&[0..80 * G]);
+    harvest(&log, &[]);
+    let mut written: Vec<Range<u64>> = (0..80u64)
+        .step_by(3)
+        .map(|g| g * G + 3 * P..g * G + 9 * P)
+        .collect();
+    written.push(40 * G + 5 * P..40 * G + 45 * P);
+    written.push(79 * G..80 * G);
+    let stamp = harvest(&log, &written);
+    let mut want = Vec::new();
+    for p in 0..80 * 64 {
+        let wrote = written.iter().any(|w| w.contains(&(p * P)));
+        if wrote || !in_ram(p) {
+            push_joined(&mut want, p * P..(p + 1) * P);
+        }
+    }
+    assert_eq!(changed(&log, &import(0, 80 * G), stamp - 1), want);
+    assert_eq!(
+        changed(&log, &import(0, 80 * G), stamp),
+        vec![40 * G + 8 * P..40 * G + 40 * P],
+        "only the pages outside the RAM"
+    );
+}
+
+/// The watched runs as every chunk's watches give them, in the table's order.
+fn runs_by_chunks(log: &DirtyLog) -> Vec<Range<u64>> {
+    let mut out = Vec::new();
+    for c in log.slots.iter().filter_map(OnceLock::get) {
+        for (g, w) in c.watches.iter().enumerate() {
+            if w.load(Ordering::Relaxed) != 0 {
+                let start = (c.first_page + ((g as u64) << GRANULE_SHIFT)) << PAGE_SHIFT;
+                push_joined(&mut out, start..start + GRANULE);
+            }
+        }
+    }
+    out
+}
+
+/// Begin gives the runs every chunk's watches give, through watches and unwatches at random,
+/// over two ranges of RAM far apart and two that share a chunk.
+#[test]
+fn begin_gives_the_runs_the_chunks_watch() {
+    const G: u64 = GRANULE;
+    for ram in [
+        vec![0..0x400_0000, 0x1_0000_0000..0x1_0400_0000],
+        vec![0..40 * G + 8 * P, 40 * G + 40 * P..80 * G],
+    ] {
+        let log = DirtyLog::new(&ram, Box::new(|| {}));
+        let end = ram[1].end;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let mut live: Vec<Range<u64>> = Vec::new();
+        let mut watched = Vec::new();
+        for _ in 0..400 {
+            if live.is_empty() || next(3) != 0 {
+                let r = &ram[next(2) as usize];
+                let start = r.start + next((r.end - r.start) / P) * P;
+                let run = start..(start + (1 + next(300)) * P).min(end);
+                log.watch(std::slice::from_ref(&run));
+                live.push(run);
+            } else {
+                let run = live.swap_remove(next(live.len() as u64) as usize);
+                log.unwatch(std::slice::from_ref(&run));
+            }
+            let stamp = log.begin(&mut watched).unwrap();
+            assert_eq!(watched, runs_by_chunks(&log));
+            let n = watched
+                .iter()
+                .map(|r| ((r.end - r.start) / G) as usize)
+                .sum();
+            assert!(log.end(stamp, &vec![0; n]));
+        }
+    }
+}

@@ -23,6 +23,11 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
 pub const REFRESH_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH";
 /// The window implementation's variable (macOS).
 pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
+/// How the guest's image is scaled to the window: `integer`, `nis` or `linear`.
+pub const SCALE_VAR: &str = "REIMS_VGPU_WINDOW_SCALE";
+/// Whether the window generates frames between the guest's: `interpolate` or `extrapolate`
+/// (`crate::smooth`).
+pub const SMOOTH_VAR: &str = "REIMS_VGPU_WINDOW_SMOOTH";
 
 /// The highest refresh rate the variable accepts, in Hz.
 const MAX_REFRESH_HZ: f64 = 1000.0;
@@ -38,6 +43,35 @@ pub struct Settings {
     pub refresh_hz: Option<f64>,
     /// Which window a display opens on macOS.
     pub window_impl: WindowImpl,
+    /// How the guest's image is scaled to the window.
+    pub scaling: Scaling,
+    /// Whether, and how, the window generates frames between the guest's.
+    pub smooth: crate::smooth::Mode,
+}
+
+/// How the guest's image is scaled to the window (`REIMS_VGPU_WINDOW_SCALE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scaling {
+    /// Fitted to the window, any ratio, filtered linearly: the window's way without the variable.
+    #[default]
+    Linear,
+    /// The largest whole multiple of the guest's mode the window holds, each guest pixel an exact
+    /// block of the window's, centred between bars; fitted as [`Linear`](Self::Linear) where the
+    /// window holds not even one ([`crate::geometry::layout_with`]).
+    Integer,
+    /// Fitted as [`Linear`](Self::Linear), scaled by NVIDIA Image Scaling (a directional scaler
+    /// and sharpening) where the fit is 1 to 2 times the guest's mode on each axis, as NIS
+    /// allows; filtered linearly elsewhere.
+    Nis,
+}
+
+/// The scaling a value names: `integer` or `nis`, in any case and spaces aside, else linear.
+pub fn parse_scaling(value: Option<&str>) -> Scaling {
+    match value.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("integer") => Scaling::Integer,
+        Some(value) if value.eq_ignore_ascii_case("nis") => Scaling::Nis,
+        _ => Scaling::Linear,
+    }
 }
 
 /// Which window a display opens on macOS (`REIMS_VGPU_WINDOW_IMPL`). Linux has SDL3's alone.
@@ -66,6 +100,8 @@ pub fn parse(borderless: Option<&str>, screens: Option<&str>, refresh: Option<&s
         screens: screens.and_then(parse_screens).unwrap_or_default(),
         refresh_hz: refresh.and_then(parse_refresh),
         window_impl: WindowImpl::AppKit,
+        scaling: Scaling::Linear,
+        smooth: crate::smooth::Mode::Off,
     }
 }
 
@@ -101,6 +137,8 @@ pub fn settings() -> &'static Settings {
             (var(BORDERLESS_VAR), var(SCREENS_VAR), var(REFRESH_VAR));
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+            scaling: parse_scaling(var(SCALE_VAR).as_deref()),
+            smooth: crate::smooth::mode_from(var(SMOOTH_VAR).as_deref()),
             ..parse(
                 borderless.as_deref(),
                 screens.as_deref(),
@@ -178,5 +216,17 @@ mod tests {
     #[test]
     fn the_settings_are_read_once() {
         assert!(std::ptr::eq(settings(), settings()));
+    }
+
+    /// Integer scaling or NIS where named, in any case; linear otherwise.
+    #[test]
+    fn scaling_is_linear_unless_integer_or_nis_is_named() {
+        assert_eq!(parse_scaling(None), Scaling::Linear);
+        assert_eq!(parse_scaling(Some("")), Scaling::Linear);
+        assert_eq!(parse_scaling(Some("nearest")), Scaling::Linear);
+        assert_eq!(parse_scaling(Some("integer")), Scaling::Integer);
+        assert_eq!(parse_scaling(Some(" Integer ")), Scaling::Integer);
+        assert_eq!(parse_scaling(Some("NIS")), Scaling::Nis);
+        assert_eq!(parse(None, None, None).scaling, Scaling::Linear);
     }
 }

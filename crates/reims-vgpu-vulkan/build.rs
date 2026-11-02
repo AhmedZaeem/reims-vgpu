@@ -182,6 +182,10 @@ const COMMITTED: &str = "metallibs";
 fn main() -> Result<(), String> {
     let manifest = PathBuf::from(var("CARGO_MANIFEST_DIR")?);
     let out = PathBuf::from(var("OUT_DIR")?);
+    if var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        nis(&manifest, &out)?;
+        smooth(&manifest, &out)?;
+    }
     println!("cargo:rerun-if-env-changed=RVG_METALLIB_DIR");
     println!("cargo:rerun-if-env-changed=RVG_METALLIB_EXPORT");
     let steps = steps(&manifest);
@@ -403,4 +407,117 @@ fn xcrun(tool: &[&str], input: &Path, output: &Path) -> Result<(), String> {
     } else {
         Err(format!("{cmd:?}: {status} ({NEEDS})"))
     }
+}
+
+/// The window's smooth motion passes on Linux (`src/swapchain/smooth_pass.rs`): each WGSL source
+/// of `src/swapchain/smooth_<name>.wgsl` compiled to SPIR-V by naga into
+/// `$OUT_DIR/smooth_<name>.spv`. Nothing of it is committed as build output.
+fn smooth(manifest: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    for name in ["luma", "compose"] {
+        let path = manifest.join(format!("src/swapchain/smooth_{name}.wgsl"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let module = naga::front::wgsl::parse_str(&source)
+            .map_err(|e| format!("smooth_{name}: {}", e.emit_to_string(&source)))?;
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .map_err(|e| format!("smooth_{name}: {}", e.emit_to_string(&source)))?;
+        let words =
+            naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+                .map_err(|e| format!("smooth_{name}: {e}"))?;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spv = out.join(format!("smooth_{name}.spv"));
+        std::fs::write(&spv, bytes).map_err(|e| format!("{}: {e}", spv.display()))?;
+    }
+    Ok(())
+}
+
+/// NVIDIA Image Scaling's scaler, for the window's NIS scaling on Linux (`src/os/linux/nis.rs`):
+/// `vendor/nis/nis_scaler.comp`, NIS's GLSL expanded for the window's one configuration
+/// (`vendor/nis/expand.sh`), compiled to SPIR-V by naga into `$OUT_DIR/nis_scaler.spv`, and the
+/// scaler's two coefficient tables, read out of NIS's unmodified `vendor/nis/NIS_Config.h`, into
+/// `$OUT_DIR/nis_coefficients.rs`. Nothing of it is committed as build output.
+fn nis(manifest: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    let dir = manifest.join("vendor/nis");
+    let (source_path, config_path) = (dir.join("nis_scaler.comp"), dir.join("NIS_Config.h"));
+    println!("cargo:rerun-if-changed={}", source_path.display());
+    println!("cargo:rerun-if-changed={}", config_path.display());
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let source = read(&source_path)?;
+    let mut frontend = naga::front::glsl::Frontend::default();
+    let options = naga::front::glsl::Options::from(naga::ShaderStage::Compute);
+    let module = frontend
+        .parse(&options, &source)
+        .map_err(|e| format!("NIS's scaler: {}", e.emit_to_string(&source)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| format!("NIS's scaler: {}", e.emit_to_string(&source)))?;
+    let words =
+        naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+            .map_err(|e| format!("NIS's scaler: {e}"))?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv = out.join("nis_scaler.spv");
+    std::fs::write(&spv, bytes).map_err(|e| format!("{}: {e}", spv.display()))?;
+    let config = read(&config_path)?;
+    let table = |name: &str| -> Result<Vec<f32>, String> {
+        let start = format!("constexpr float {name}[kPhaseCount][kFilterSize] = {{");
+        let from = config
+            .find(&start)
+            .ok_or_else(|| format!("NIS_Config.h has no {name}"))?
+            + start.len();
+        let to = config[from..]
+            .find("};")
+            .ok_or_else(|| format!("NIS_Config.h: {name} has no end"))?
+            + from;
+        let values: Vec<f32> = config[from..to]
+            .split(|c: char| c == ',' || c == '{' || c == '}' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.trim_end_matches('f')
+                    .parse::<f32>()
+                    .map_err(|e| format!("{name}: {t}: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if values.len() != 64 * 8 {
+            return Err(format!(
+                "NIS_Config.h: {name} holds {} values, not 64x8",
+                values.len()
+            ));
+        }
+        Ok(values)
+    };
+    let rust = |name: &str, doc: &str, values: &[f32]| {
+        let rows: Vec<String> = values
+            .chunks(8)
+            .map(|row| {
+                format!(
+                    "[{}]",
+                    row.iter()
+                        .map(|v| format!("{v:?}_f32"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect();
+        format!(
+            "/// {doc}, a row of 8 taps per phase of 64 (NIS_Config.h).\npub const {name}: [[f32; 8]; 64] = [\n    {},\n];\n",
+            rows.join(",\n    ")
+        )
+    };
+    let text = format!(
+        "// Generated by build.rs from vendor/nis/NIS_Config.h (MIT): NIS's scaler coefficients.\n{}{}",
+        rust("COEF_SCALE", "NIS's scaling filter", &table("coef_scale")?),
+        rust("COEF_USM", "NIS's unsharp-mask filter", &table("coef_usm")?),
+    );
+    let coefficients = out.join("nis_coefficients.rs");
+    std::fs::write(&coefficients, text).map_err(|e| format!("{}: {e}", coefficients.display()))
 }

@@ -23,12 +23,13 @@ use crate::memory::cursor::{Cursor, WritableCursor};
 use crate::memory::map::MemoryMap;
 use crate::memory::mapping::Mapping;
 use crate::memory::page_table::PageTableWalker;
-use crate::platform::device::GpuDevice;
+use crate::platform::device::{CopyLevel, GpuDevice, RangeHold, Staging, StagingRefused};
 use crate::platform::types::NsErrorText;
 use crate::platform::{Handle, Platform};
 use crate::raise::{OnFault, RaiseResult};
 use crate::resources::host::{CallBorrow, MappedAddress, ResourceHost};
 use crate::resources::manager::ResourceManager;
+use crate::resources::page_in::PagedRuns;
 use crate::resources::resource::{Resource, with_platform};
 use crate::rt::once::ProcessOnce;
 use crate::rt::queue::SerialQueue;
@@ -736,6 +737,47 @@ impl<P: Platform> ResourceHost<P> for GpuTask<P> {
         length: u64,
     ) -> RaiseResult<P::Buffer> {
         GpuTask::new_buffer_for_virtual_page(self, hold, page, length)
+    }
+
+    fn page_in_host_copy(&self) -> CopyLevel {
+        self.device_handle()
+            .map_or(CopyLevel::Off, |d| d.page_in_host_copy())
+    }
+
+    fn page_in_runs(
+        &self,
+        hold: Hold<'_>,
+        page: u32,
+        length: u64,
+    ) -> RaiseResult<Option<PagedRuns>> {
+        GpuTask::page_in_runs(self, hold, page, length)
+    }
+
+    fn copy_page_in_runs(&self, runs: &PagedRuns, into: &mut [u8]) {
+        GpuTask::<P>::copy_page_in_runs(runs, into);
+    }
+
+    fn page_in_staging(&self, length: u64) -> Result<Staging<P>, StagingRefused> {
+        match self.device_handle() {
+            Some(d) => d.page_in_staging(length),
+            None => Err(StagingRefused::Unavailable),
+        }
+    }
+
+    fn hold_buffer_range(&self, length: u64) -> Option<RangeHold> {
+        self.device_handle()
+            .and_then(|d| d.hold_buffer_range(length))
+    }
+
+    fn new_buffer_for_page_in_runs(
+        &self,
+        _hold: Hold<'_>,
+        page: u32,
+        length: u64,
+        runs: &PagedRuns,
+        range: RangeHold,
+    ) -> RaiseResult<P::Buffer> {
+        GpuTask::new_buffer_for_page_in_runs(self, page, length, runs, range)
     }
 
     fn prepare_backing(

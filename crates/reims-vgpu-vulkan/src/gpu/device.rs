@@ -30,7 +30,9 @@ use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
 use reims_vgpu_core::host::HostPtr;
 use reims_vgpu_core::platform::caps::DeviceCaps;
-use reims_vgpu_core::platform::device::{FunctionResolver, GpuDevice, NoCopyDeallocator};
+use reims_vgpu_core::platform::device::{
+    CopyLevel, FunctionResolver, GpuDevice, NoCopyDeallocator, RangeHold, Staging, StagingRefused,
+};
 use reims_vgpu_core::platform::os::vm::HostVm;
 use reims_vgpu_core::platform::types::{
     NsErrorText, PixelFormatInfo, ResourceAddressRange, SizeAndAlign, TextureLevelInfo,
@@ -232,6 +234,73 @@ static SURFACE_BUFFERS: Mutex<BTreeMap<u64, Vec<Weak<BufferObject>>>> = Mutex::n
 /// after the first is kept, and shares its range, where it would otherwise find the address
 /// counted and no live buffer to share, and die.
 static SURFACE_BUFFER_MAKES: Mutex<()> = Mutex::new(());
+
+/// The runtime buffer the textures over each surface are made over, by the device's ID and the
+/// surface's memory (its base address and allocation size: every object over the surface, a
+/// lookup's in another task included, has its own key but lies over the same memory), held
+/// without keeping it: a texture made over a surface while one made over it
+/// before still holds that buffer is made over the same buffer, so the runtime gives the
+/// textures over the same bytes one device-local home (it shares homes within one buffer).
+static SURFACE_TEXTURE_BUFFERS: Mutex<BTreeMap<(u64, usize, u64), SurfaceTextureBuffer>> =
+    Mutex::new(BTreeMap::new());
+
+/// A [`SURFACE_TEXTURE_BUFFERS`] entry: the buffer, and the holds of the textures made over it
+/// after the first ([`SurfaceTextureHolds`]).
+struct SurfaceTextureBuffer {
+    buffer: rt::WeakBuffer,
+    holds: Weak<Mutex<Vec<SurfaceTextureHold>>>,
+}
+
+/// The holds of the textures made over a shared surface buffer after the first, each with its
+/// surface, which the buffer's range token keeps: each goes once the runtime freed its texture,
+/// after the last command buffer that used it, as a texture's own buffer would have let it go,
+/// at the next texture made over the buffer, or with the buffer. Kept until the buffer went, a
+/// surface textures are made over every frame held one more texture's range and descriptor in
+/// Metal's space a frame, and every finished task's hold of it, while the surface lived.
+type SurfaceTextureHolds = Arc<Mutex<Vec<SurfaceTextureHold>>>;
+
+/// A texture's entry of [`SurfaceTextureHolds`]: the texture, held without keeping it, and its
+/// hold with its surface.
+type SurfaceTextureHold = (rt::WeakTexture, rt::RangeToken);
+
+/// Keeps `texture`'s hold `space`, with its `surface`, among the `holds` of the shared buffer it
+/// was made over, letting go of those whose textures the runtime freed. They go after the lock:
+/// a hold's drop takes Metal's space.
+fn keep_texture_hold(
+    holds: &SurfaceTextureHolds,
+    texture: &rt::Texture,
+    space: &Arc<metal_space::Hold>,
+    surface: &Arc<OsSurface>,
+) {
+    let gone: Vec<SurfaceTextureHold> = {
+        let mut holds = holds.lock();
+        let (live, gone) = std::mem::take(&mut *holds)
+            .into_iter()
+            .partition(|(texture, _)| texture.lives());
+        *holds = live;
+        holds.push((
+            texture.weak(),
+            Box::new((Arc::clone(space), Arc::clone(surface))),
+        ));
+        gone
+    };
+    drop(gone);
+}
+
+/// Has every device the process adopted write into the memory what it kept of the GPU's writes
+/// over the host addresses `host` (`None`: every one), returning once each is there
+/// (`rt::Device::write_back_deferred`): lock hints' synchronize. A device's refusal is logged and
+/// the others still asked.
+pub(crate) fn write_back_deferred(host: Option<std::ops::Range<u64>>) {
+    let devices: Vec<rt::Device> = (DEVICES.lock().iter())
+        .map(|(_, device)| device.raw.clone())
+        .collect();
+    for device in devices {
+        if let Err(e) = device.write_back_deferred(host.clone()) {
+            log::warn!("lock hints: a device's write-back of what it kept failed: {e}");
+        }
+    }
+}
 
 /// The runtime device of the first device the process adopted, if it adopted one.
 pub(crate) fn first_adopted() -> Option<rt::Device> {
@@ -702,6 +771,56 @@ impl VulkanDevice {
         })
     }
 
+    /// The runtime buffer a texture over `surface` is made over, for the texture's hold on the
+    /// surface's range (`space`): the live one textures over it were made over before
+    /// ([`SURFACE_TEXTURE_BUFFERS`]), with the holds its range token keeps, which the made texture's
+    /// hold joins ([`keep_texture_hold`]), or a new one
+    /// ([`buffer_over_surface`](Self::buffer_over_surface)) whose range token keeps the hold.
+    fn texture_buffer_over_surface(
+        &self,
+        sel: &'static str,
+        surface: &Arc<OsSurface>,
+        space: &Arc<metal_space::Hold>,
+    ) -> RaiseResult<Option<(rt::Buffer, Option<SurfaceTextureHolds>)>> {
+        use reims_vgpu_core::platform::os::surface::Surface as _;
+        // REIMS_VGPU_SHARE_SURFACE_TEXTURES=1 shares the buffer (a local measurement switch: with
+        // homes shared the dirty log's publications miss the runtime's hold bound far more often).
+        static SHARE: OnceLock<bool> = OnceLock::new();
+        if !*SHARE.get_or_init(|| {
+            std::env::var_os("REIMS_VGPU_SHARE_SURFACE_TEXTURES").is_some_and(|v| v == "1")
+        }) {
+            let token: rt::RangeToken = Box::new(Arc::clone(space));
+            return Ok(self
+                .buffer_over_surface(sel, surface, token)?
+                .map(|buffer| (buffer, None)));
+        }
+        let key = (
+            self.id().0,
+            surface.base_address().addr(),
+            surface.alloc_size(),
+        );
+        let mut buffers = SURFACE_TEXTURE_BUFFERS.lock();
+        buffers.retain(|_, entry| entry.buffer.upgrade().is_some());
+        if let Some(entry) = buffers.get(&key)
+            && let (Some(buffer), Some(holds)) = (entry.buffer.upgrade(), entry.holds.upgrade())
+        {
+            return Ok(Some((buffer, Some(holds))));
+        }
+        let holds: SurfaceTextureHolds = Arc::new(Mutex::new(Vec::new()));
+        let token: rt::RangeToken = Box::new((Arc::clone(space), Arc::clone(&holds)));
+        let made = self.buffer_over_surface(sel, surface, token)?;
+        if let Some(buffer) = &made {
+            buffers.insert(
+                key,
+                SurfaceTextureBuffer {
+                    buffer: buffer.downgrade(),
+                    holds: Arc::downgrade(&holds),
+                },
+            );
+        }
+        Ok(made.map(|buffer| (buffer, None)))
+    }
+
     /// A live buffer of this device over the surface `key` at its range's address
     /// ([`SURFACE_BUFFERS`]), forgetting those gone.
     fn live_surface_buffer(&self, key: u64) -> Option<VulkanBuffer> {
@@ -810,62 +929,45 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
     /// the runtime's descriptor, which takes an address.
     fn new_buffer_over_host_memory(
         &self,
-        _on: OnFault,
+        on: OnFault,
         bytes: HostRange<'_>,
         options: u64,
         deallocator: Option<NoCopyDeallocator>,
     ) -> RaiseResult<Option<VulkanBuffer>> {
-        let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
-        let options = crate::gpu::resource_options(sel, options);
-        let slot = deallocator.map(|d| Arc::new(Mutex::new(Some(d))));
-        let run = slot
-            .as_ref()
-            .map(|slot| runtime_deallocator(slot, |d: NoCopyDeallocator, _, _| d()));
-        let start = pointer(sel, bytes.ptr());
-        let offset = u64::try_from(start.as_ptr().addr()).unwrap_or(0);
-        let (placement, mut placing) =
-            metal_space::placing(bytes.len(), metal_space::Bytes::NoCopy(offset), None);
-        let token = placing.token();
-        // The bytes, or a writable twin of them where the runtime cannot import them as mapped,
-        // and what keeps them mapped until the runtime freed its import.
-        let (imported, run, keep, kept) =
-            no_copy_release(start, bytes.len(), run, backing::ImportSite::NoCopyBytes);
-        let made = create(
-            sel,
-            Policy::Dies,
-            placed_nil(&placing, Nil::BufferLength),
-            || {
-                // SAFETY: `HostRange::new`'s contract keeps the bytes mapped until the deallocator
-                // runs, or for the buffer's life with none, and an unmap of core's through the
-                // platform's VM waits for the keep-alive; a twin of them stays until it goes.
-                let memory = unsafe { crate::os::host_memory(imported, bytes.logged()) };
-                let contents = rt::BufferContents::NoCopy {
-                    memory,
-                    deallocator: run,
-                    keep_alive: Some(keep),
-                };
-                let descriptor = rt::BufferDescriptor::new(bytes.len(), options, contents)
-                    .with_placement(placement);
-                match self
-                    .raw
-                    .new_buffer_with_descriptor(with_token(descriptor, token))
-                {
-                    Ok(raw) => Ok(Some(raw)),
-                    // Pages Metal makes no buffer over: nil.
-                    Err(_) if !OsVm::new().readable(bytes.ptr(), bytes.len()) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            },
-        )
-        .map(Option::flatten);
-        keep_unrun(&made, slot);
-        made.map(|b| {
-            b.map(|raw| {
-                let buffer = self.buffer(raw, None);
-                buffer.backing.imported(kept);
-                buffer
-            })
-        })
+        self.no_copy_buffer(on, bytes, options, deallocator, None)
+    }
+
+    /// How far page-ins are copied on the CPU ([`crate::gpu::page_in::level`]).
+    fn page_in_host_copy(&self) -> CopyLevel {
+        crate::gpu::page_in::level()
+    }
+
+    /// The range of Metal's space a no-copy buffer of `length` bytes takes, held without it
+    /// ([`metal_space::hold_no_copy`]), while page-ins are copied on the CPU.
+    fn hold_buffer_range(&self, length: u64) -> Option<RangeHold> {
+        if !crate::gpu::page_in::on() {
+            return None;
+        }
+        metal_space::hold_no_copy(length, crate::gpu::page_in::hold_offset()).map(RangeHold::new)
+    }
+
+    /// [`new_buffer_over_host_memory`](GpuDevice::new_buffer_over_host_memory), made in `range`
+    /// where it fits there ([`metal_space::placing_in`]).
+    fn new_buffer_over_host_memory_in(
+        &self,
+        on: OnFault,
+        bytes: HostRange<'_>,
+        options: u64,
+        deallocator: Option<NoCopyDeallocator>,
+        range: RangeHold,
+    ) -> RaiseResult<Option<VulkanBuffer>> {
+        let held = range.take::<metal_space::Hold>().ok();
+        self.no_copy_buffer(on, bytes, options, deallocator, held)
+    }
+
+    /// A staging region for a page-in copied on the CPU ([`crate::gpu::page_in::staging`]).
+    fn page_in_staging(&self, length: u64) -> Result<Staging<VulkanPlatform>, StagingRefused> {
+        crate::gpu::page_in::staging(self, length)
     }
 
     /// A no-copy buffer over all of the surface's memory, holding one reference of the surface
@@ -954,6 +1056,20 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
     /// device ([`metal_space::FirstUse::Queue`]).
     fn new_command_queue(&self) -> Option<VulkanCommandQueue> {
         let raw = get("newCommandQueue", || self.raw.new_command_queue());
+        metal_space::first_use(metal_space::FirstUse::Queue);
+        Some(Obj::new(QueueObject::new(raw, self.clone_ref())))
+    }
+
+    /// A queue of at most `count` uncompleted command buffers, as Metal's; `count` 0 is refused,
+    /// as Metal's validation ends the process. A first use of Metal's device.
+    fn new_command_queue_with_max_command_buffer_count(
+        &self,
+        count: usize,
+    ) -> Option<VulkanCommandQueue> {
+        let raw = get("newCommandQueueWithMaxCommandBufferCount:", || {
+            self.raw
+                .new_command_queue_with_max_command_buffer_count(count)
+        });
         metal_space::first_use(metal_space::FirstUse::Queue);
         Some(Obj::new(QueueObject::new(raw, self.clone_ref())))
     }
@@ -1401,13 +1517,14 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
         let surface = Arc::new(surface.clone_ref());
         // The texture's hold on its surface's range, which the range token of the buffer it is
         // over holds too: the range goes once the runtime frees that buffer, after the last
-        // command buffer that used the texture completed, as Metal frees it ([`metal_space::Hold`]).
+        // command buffer that used the texture completed, as Metal frees it ([`metal_space::Hold`]),
+        // or, over a shared buffer, once the runtime freed the texture ([`SurfaceTextureHolds`]).
         let space = Arc::new(metal_space::surface(
             surface.id().0,
             reims_vgpu_core::platform::os::surface::Surface::alloc_size(&*surface),
         ));
-        let token: rt::RangeToken = Box::new(Arc::clone(&space));
-        let Some(buffer) = self.buffer_over_surface(sel, &surface, token)? else {
+        let Some((buffer, shared)) = self.texture_buffer_over_surface(sel, &surface, &space)?
+        else {
             return Ok(None);
         };
         let format = fields.raw_pixel_format();
@@ -1418,6 +1535,9 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
         else {
             return Ok(None);
         };
+        if let Some(holds) = shared {
+            keep_texture_hold(&holds, &raw, &space, &surface);
+        }
         let gpu_read_only = crate::gpu::resource::writes_never_reach(Some(&surface), None);
         Ok(Some(Obj::new(TextureObject {
             raw,
@@ -1790,6 +1910,74 @@ pub(crate) fn two_plane_xr10(pf: metal2vulkan::metal::PixelFormat) -> bool {
         pf,
         PixelFormat::RGB10A82PXR10 | PixelFormat::RGB10A82PXR10SRGB
     )
+}
+
+impl VulkanDevice {
+    /// `newBufferWithBytesNoCopy:length:options:deallocator:`, at the range `held` keeps where one
+    /// is given and the buffer fits it ([`metal_space::placing_in`]), else where the space places
+    /// it now.
+    fn no_copy_buffer(
+        &self,
+        _on: OnFault,
+        bytes: HostRange<'_>,
+        options: u64,
+        deallocator: Option<NoCopyDeallocator>,
+        held: Option<metal_space::Hold>,
+    ) -> RaiseResult<Option<VulkanBuffer>> {
+        let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
+        let options = crate::gpu::resource_options(sel, options);
+        let slot = deallocator.map(|d| Arc::new(Mutex::new(Some(d))));
+        let run = slot
+            .as_ref()
+            .map(|slot| runtime_deallocator(slot, |d: NoCopyDeallocator, _, _| d()));
+        let start = pointer(sel, bytes.ptr());
+        let offset = u64::try_from(start.as_ptr().addr()).unwrap_or(0);
+        let (placement, mut placing) = match held {
+            Some(hold) => crate::gpu::page_in::placing_held(hold, bytes.len(), offset),
+            None => metal_space::placing(bytes.len(), metal_space::Bytes::NoCopy(offset), None),
+        };
+        let token = placing.token();
+        // The bytes, or a writable twin of them where the runtime cannot import them as mapped,
+        // and what keeps them mapped until the runtime freed its import.
+        let (imported, run, keep, kept) =
+            no_copy_release(start, bytes.len(), run, backing::ImportSite::NoCopyBytes);
+        let made = create(
+            sel,
+            Policy::Dies,
+            placed_nil(&placing, Nil::BufferLength),
+            || {
+                // SAFETY: `HostRange::new`'s contract keeps the bytes mapped until the deallocator
+                // runs, or for the buffer's life with none, and an unmap of core's through the
+                // platform's VM waits for the keep-alive; a twin of them stays until it goes.
+                let memory = unsafe { crate::os::host_memory(imported, bytes.logged()) };
+                let contents = rt::BufferContents::NoCopy {
+                    memory,
+                    deallocator: run,
+                    keep_alive: Some(keep),
+                };
+                let descriptor = rt::BufferDescriptor::new(bytes.len(), options, contents)
+                    .with_placement(placement);
+                match self
+                    .raw
+                    .new_buffer_with_descriptor(with_token(descriptor, token))
+                {
+                    Ok(raw) => Ok(Some(raw)),
+                    // Pages Metal makes no buffer over: nil.
+                    Err(_) if !OsVm::new().readable(bytes.ptr(), bytes.len()) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            },
+        )
+        .map(Option::flatten);
+        keep_unrun(&made, slot);
+        made.map(|b| {
+            b.map(|raw| {
+                let buffer = self.buffer(raw, None);
+                buffer.backing.imported(kept);
+                buffer
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2898,4 +3086,52 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "macos")]
     pub(crate) mod metal_tests;
+
+    /// A page-in copied on the CPU holds its transfer buffer's range (core's
+    /// `resources::page_in`): buffers made after the hold take the addresses they took after the
+    /// buffer, and the buffer made later in the held range takes the address it took first. The
+    /// device's side of the check the model makes (`metal_space`'s
+    /// `a_held_transfer_buffer_range_numbers_as_the_buffer`).
+    #[test]
+    fn a_held_no_copy_range_numbers_buffers_as_the_buffer() {
+        use reims_vgpu_core::platform::device::RangeHold;
+        use reims_vgpu_core::platform::resource::Buffer as _;
+        const LENGTH: u64 = 0x40000;
+        let d = dev();
+        let vm = OsVm::new();
+        let page = usize::try_from(metal_space::PAGE).unwrap();
+        let at = vm.allocate_anywhere(LENGTH + metal_space::PAGE).unwrap();
+        // Bytes that start one of Metal's pages, as a hold takes them to.
+        let first = HostPtr::from_addr(at.addr().next_multiple_of(page));
+        // SAFETY: `LENGTH` bytes of the allocation, mapped until the test's end, after every
+        // buffer over them went.
+        let bytes = || unsafe { HostRange::new(first, LENGTH) };
+        let own = |length: u64| {
+            d.new_buffer_of_length(OnFault::Return, length, 0)
+                .unwrap()
+                .unwrap()
+        };
+        let addresses = |buffers: &[VulkanBuffer]| -> Vec<u64> {
+            buffers.iter().map(|b| b.gpu_address()).collect()
+        };
+        let sizes = [0x5000, 0x60000, 0x8000];
+        let transfer = d
+            .new_buffer_over_host_memory(OnFault::Return, bytes(), 0, None)
+            .unwrap()
+            .unwrap();
+        let after: Vec<VulkanBuffer> = sizes.into_iter().map(own).collect();
+        let (at_transfer, followed) = (transfer.gpu_address(), addresses(&after));
+        drop(after);
+        drop(transfer);
+        let range = RangeHold::new(metal_space::hold_no_copy(LENGTH, 0).unwrap());
+        let after: Vec<VulkanBuffer> = sizes.into_iter().map(own).collect();
+        assert_eq!(addresses(&after), followed);
+        let late = d
+            .new_buffer_over_host_memory_in(OnFault::Return, bytes(), 0, None, range)
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.gpu_address(), at_transfer);
+        drop((late, after));
+        assert!(vm.deallocate(at, LENGTH + metal_space::PAGE).is_success());
+    }
 }

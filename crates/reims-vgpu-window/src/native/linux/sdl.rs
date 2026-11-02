@@ -278,6 +278,9 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
         k if k == SDL_EVENT_KEY_DOWN.0 || k == SDL_EVENT_KEY_UP.0 => {
             // SAFETY: a key event.
             let key = unsafe { event.key };
+            if key.down {
+                smooth_key(shell, &key);
+            }
             keymap::usb_usage(key.scancode.0).is_some_and(|usage| {
                 shell
                     .input
@@ -287,6 +290,18 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
             })
         }
         _ => false,
+    }
+}
+
+/// What a key going down does to smooth motion (`crate::smooth`): every key shuts its gate for a
+/// while, and Ctrl+Alt+M turns it off, and on again ([`Surface::toggle_smooth`]
+/// (super::render::Surface::toggle_smooth)). The key reaches the guest all the same.
+fn smooth_key(shell: &Shell, key: &SDL_KeyboardEvent) {
+    let surface = shell.window.surface();
+    surface.key_down(super::now());
+    let held = |modifier: SDL_Keymod| key.r#mod.0 & modifier.0 != 0;
+    if !key.repeat && key.scancode == SDL_SCANCODE_M && held(SDL_KMOD_CTRL) && held(SDL_KMOD_ALT) {
+        surface.toggle_smooth();
     }
 }
 

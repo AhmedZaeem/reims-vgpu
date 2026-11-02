@@ -512,6 +512,12 @@ pub struct Held {
 }
 
 impl Held {
+    /// Whether a plain range for `length` bytes would hold no more pages than its own.
+    fn fits(&self, length: u64) -> bool {
+        (length.max(1).checked_next_multiple_of(PAGE))
+            .is_some_and(|pages| pages <= self.pages.end - self.pages.start)
+    }
+
     /// Its address: what `gpuAddress` answers.
     pub const fn address(&self) -> u64 {
         self.address
@@ -1715,6 +1721,56 @@ pub fn placing(length: u64, bytes: Bytes, pin: Option<u64>) -> (rt::AddressPlace
         ),
     };
     (rt::AddressPlacement::At(address), placing)
+}
+
+/// A hold of the range a no-copy buffer of `length` bytes takes whose first byte lies `offset`
+/// bytes into one of Metal's pages ([`Bytes::NoCopy`]), made now, without the buffer: the range
+/// its [`placing`] and its range token hold, so later placements number after it as after the
+/// buffer, and its drop frees the range as the token's does. `None` where the space has no range
+/// for it, where such a buffer would be nil. A page-in core copies on the CPU holds the range of
+/// the transfer buffer it does not make (core's `resources::page_in`), at the largest offset a
+/// mapping of core's may take ([`super::page_in::hold_offset`]), so that the buffer made later in
+/// it fits wherever its mapping lies ([`placing_in`]).
+pub fn hold_no_copy(length: u64, offset: u64) -> Option<Hold> {
+    let (_, placing) = placing(length, Bytes::NoCopy(offset), None);
+    if placing.held.is_empty() {
+        return None;
+    }
+    Some(placing.made())
+}
+
+/// Where a no-copy buffer of `length` bytes, `bytes`, is made in the range `hold` keeps
+/// ([`hold_no_copy`]): at that range, its bytes' offset into their first page kept, where its
+/// pages fit the range's, the range never let go meanwhile; else the hold goes and [`placing`]
+/// places the buffer now. With whether it went in the hold's range.
+pub fn placing_in(
+    mut hold: Hold,
+    length: u64,
+    bytes: Bytes,
+) -> (rt::AddressPlacement, Placing, bool) {
+    let offset = match bytes {
+        Bytes::NoCopy(offset) => offset & (PAGE - 1),
+        Bytes::Own { .. } | Bytes::Heap => 0,
+    };
+    let fits = length.checked_add(offset).is_some_and(|needed| {
+        matches!(&hold.0, Kept::Own(held)
+            if held.len() == 1 && held.iter().all(|h| !h.pinned && h.fits(needed)))
+    });
+    if fits && let Kept::Own(held) = std::mem::take(&mut hold.0) {
+        let address = held
+            .first()
+            .map_or(REFUSED, |h| rt::GpuAddress(h.address() + offset));
+        let placing = Placing {
+            placed: Some(false),
+            held,
+            slot: None,
+            reserved: None,
+        };
+        return (rt::AddressPlacement::At(address), placing, true);
+    }
+    drop(hold);
+    let (placement, placing) = placing(length, bytes, None);
+    (placement, placing, false)
 }
 
 /// The bytes of the buffer Metal makes with a sparse heap, after the heap's own range: one page
@@ -3771,5 +3827,52 @@ mod tests {
         process().release(pin);
         // A new surface range for the key, wherever the space places it.
         assert!(surface(KEY, PAGE).address().is_some());
+    }
+
+    /// A page-in's hold of the transfer buffer's range numbers what follows as the buffer did, on
+    /// the process's space ([`hold_no_copy`], [`placing_in`]): the hold takes the buffer's
+    /// address; buffers made after it take the addresses they took after the buffer; the buffer
+    /// made later in the hold's range takes its address, and what follows it is numbered as
+    /// after a buffer made at the start; a buffer whose bytes start further into a page than
+    /// the hold allows is placed anew; and the hold's drop frees the range as the buffer's
+    /// release does.
+    #[test]
+    fn a_held_transfer_buffer_range_numbers_as_the_buffer() {
+        const LENGTH: u64 = 0x40000;
+        let others: [u64; 3] = [0x5000, 0x60000, PAGE];
+        let make = |length: u64| placing(length, Bytes::NoCopy(0), None).1.made();
+        let addresses =
+            |holds: &[Hold]| -> Vec<Option<u64>> { holds.iter().map(Hold::address).collect() };
+        // The transfer buffer made, then the others.
+        let buffer = make(LENGTH);
+        let after_buffer: Vec<Hold> = others.iter().map(|&l| make(l)).collect();
+        let next_after_buffer = make(0x8000);
+        let (at_buffer, followed) = (buffer.address(), addresses(&after_buffer));
+        let next = next_after_buffer.address();
+        drop((next_after_buffer, after_buffer, buffer));
+        // Its range held instead, then the others.
+        let held = hold_no_copy(LENGTH, 0).unwrap();
+        assert_eq!(held.address(), at_buffer);
+        let after_hold: Vec<Hold> = others.iter().map(|&l| make(l)).collect();
+        assert_eq!(addresses(&after_hold), followed);
+        // The buffer made later in the held range, at its address, then one more.
+        let (placement, made, fitted) = placing_in(held, LENGTH, Bytes::NoCopy(0x7f00_0000_0000));
+        assert!(fitted);
+        assert!(matches!(placement, rt::AddressPlacement::At(a) if Some(a.0) == at_buffer));
+        let converted = made.made();
+        assert_eq!(converted.address(), at_buffer);
+        let one_more = make(0x8000);
+        assert_eq!(one_more.address(), next);
+        drop((one_more, after_hold, converted));
+        // Three pages held at a page's start; bytes 12 KiB into a page need a fourth.
+        let small = hold_no_copy(3 * PAGE, 0).unwrap();
+        let small_at = small.address();
+        let (_, anew, fitted) = placing_in(small, 3 * PAGE, Bytes::NoCopy(0x3000));
+        assert!(!fitted);
+        drop(anew.made());
+        // A dropped hold frees its range: the next buffer of its length takes its address.
+        let again = hold_no_copy(3 * PAGE, 0).unwrap();
+        assert_eq!(again.address(), small_at);
+        drop(again);
     }
 }

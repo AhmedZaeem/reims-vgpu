@@ -35,6 +35,14 @@
 //! with the same protection, whatever their files; a run mapped through a dma-buf and one mapped
 //! from its file never are.
 //!
+//! **Answers kept.** What [`pieces`] and [`writable`] answer for a range depends only on the
+//! runs and registrations that meet it, so the table keeps each answer, by range, in one of
+//! [`KEPT`] slots, until a run that meets the range is added or removed, or a registration is
+//! added or removed (which forgets them all). Imports and dirty-log resolves ask about the same
+//! ranges of guest memory again and again; under the iOS Simulator's load (a macOS guest, RTX
+//! A5000 Laptop) walking them took about 8% of the FIFO thread's time, most of it the runs'
+//! B-tree.
+//!
 //! The table is a leaf lock: nothing is called under it.
 
 use std::collections::BTreeMap;
@@ -102,6 +110,66 @@ pub(crate) struct Piece {
     pub(crate) prot: i32,
 }
 
+/// The slots of each lookup's answers kept (module docs, "Answers kept").
+const KEPT: usize = 256;
+
+/// An answer kept: the range it is for, and the answer.
+#[derive(Debug)]
+struct Kept<T> {
+    first: u64,
+    end: u64,
+    answer: T,
+}
+
+/// The answers [`pieces`] and [`writable`] gave, by range (module docs, "Answers kept").
+#[derive(Debug)]
+struct Answers {
+    pieces: [Option<Kept<Option<Vec<Piece>>>>; KEPT],
+    writable: [Option<Kept<Option<bool>>>; KEPT],
+}
+
+impl Answers {
+    const fn new() -> Answers {
+        Answers {
+            pieces: [const { None }; KEPT],
+            writable: [const { None }; KEPT],
+        }
+    }
+
+    /// The slot of the range `first..end`.
+    fn slot(first: u64, end: u64) -> usize {
+        let mixed = (first ^ end.rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        usize::try_from(mixed >> 56).unwrap_or(0) % KEPT
+    }
+
+    /// Forgets the answers for the ranges that meet `first..end`.
+    fn forget_over(&mut self, first: u64, end: u64) {
+        fn over<T>(slots: &mut [Option<Kept<T>>], first: u64, end: u64) {
+            for slot in slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|k| k.first < end && first < k.end)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        over(&mut self.pieces, first, end);
+        over(&mut self.writable, first, end);
+    }
+
+    /// Forgets every answer.
+    fn forget_all(&mut self) {
+        *self = Answers::new();
+    }
+}
+
+impl Default for Answers {
+    fn default() -> Answers {
+        Answers::new()
+    }
+}
+
 /// The table (module docs).
 #[derive(Debug, Default)]
 struct Table {
@@ -109,6 +177,8 @@ struct Table {
     runs: BTreeMap<u64, Run>,
     /// The pairs of neighbouring runs the kernel holds as one mapping ([`joined`]).
     joins: usize,
+    /// The answers kept (module docs, "Answers kept").
+    answers: Answers,
 }
 
 /// The process's table.
@@ -116,6 +186,7 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     registered: Vec::new(),
     runs: BTreeMap::new(),
     joins: 0,
+    answers: Answers::new(),
 });
 
 /// Whether the kernel holds the run `a` from `a_first` and the run `b` from `b_first` as one
@@ -152,6 +223,7 @@ impl Table {
     /// Adds a run over bytes no run holds, counting the neighbours it joins.
     fn insert(&mut self, first: u64, run: Run) {
         self.joins += self.joins_beside(first, &run);
+        self.answers.forget_over(first, run.end);
         self.runs.insert(first, run);
     }
 
@@ -159,7 +231,106 @@ impl Table {
     fn remove(&mut self, first: u64) -> Option<Run> {
         let run = self.runs.remove(&first)?;
         self.joins -= self.joins_beside(first, &run);
+        self.answers.forget_over(first, run.end);
         Some(run)
+    }
+
+    /// Registers `first..end` as showing `backing` (`Registration::new`): counted again where
+    /// the same bytes are registered over the same file and offset.
+    fn register(&mut self, first: u64, end: u64, backing: &Backing) {
+        match self
+            .registered
+            .iter_mut()
+            .find(|r| r.is(first, end, backing))
+        {
+            Some(r) => r.count += 1,
+            None => {
+                self.registered.push(Registered {
+                    first,
+                    end,
+                    backing: backing.clone(),
+                    count: 1,
+                });
+                self.answers.forget_all();
+            }
+        }
+    }
+
+    /// Counts the registration of `first..end` over `backing` down, and drops it at the last.
+    fn unregister(&mut self, first: u64, end: u64, backing: &Backing) {
+        if let Some(at) = (self.registered.iter()).position(|r| r.is(first, end, backing)) {
+            let r = &mut self.registered[at];
+            r.count -= 1;
+            if r.count == 0 {
+                self.registered.remove(at);
+                self.answers.forget_all();
+            }
+        }
+    }
+
+    /// [`pieces`]'s answer for `first..end`, walked ([`file_at`](Self::file_at)).
+    fn walk_pieces(&self, first: u64, end: u64) -> Option<Vec<Piece>> {
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut at = first;
+        while at < end {
+            let (fd, offset, prot, to) = self.file_at(at, end)?;
+            match pieces.last_mut() {
+                Some(last)
+                    if Arc::ptr_eq(&last.backing.fd, fd)
+                        && last.backing.offset + last.length == offset
+                        && last.prot == prot =>
+                {
+                    last.length += to - at;
+                }
+                _ => pieces.push(Piece {
+                    at: at - first,
+                    length: to - at,
+                    backing: Backing {
+                        fd: Arc::clone(fd),
+                        offset,
+                    },
+                    prot,
+                }),
+            }
+            at = to;
+        }
+        Some(pieces)
+    }
+
+    /// [`pieces`]'s answer for `first..end`, kept (module docs, "Answers kept").
+    fn pieces_kept(&mut self, first: u64, end: u64) -> Option<Vec<Piece>> {
+        let slot = Answers::slot(first, end);
+        if let Some(Some(k)) = self.answers.pieces.get(slot)
+            && k.first == first
+            && k.end == end
+        {
+            return k.answer.clone();
+        }
+        let answer = self.walk_pieces(first, end);
+        if let Some(kept) = self.answers.pieces.get_mut(slot) {
+            *kept = Some(Kept {
+                first,
+                end,
+                answer: answer.clone(),
+            });
+        }
+        answer
+    }
+
+    /// [`writable`]'s answer for `first..end`, kept (module docs, "Answers kept").
+    fn writable_kept(&mut self, first: u64, end: u64) -> Option<bool> {
+        let slot = Answers::slot(first, end);
+        if let Some(Some(k)) = self.answers.writable.get(slot)
+            && k.first == first
+            && k.end == end
+        {
+            return k.answer;
+        }
+        let answer = self.all_have(first, end, libc::PROT_WRITE);
+        if let Some(kept) = self.answers.writable.get_mut(slot) {
+            *kept = Some(Kept { first, end, answer });
+        }
+        answer
     }
 
     /// The run holding byte `at`: its first byte and itself.
@@ -364,32 +535,7 @@ pub(crate) fn forget(first: u64, length: u64) {
 /// has no file behind it.
 pub(crate) fn pieces(first: u64, length: u64) -> Option<Vec<Piece>> {
     let end = first.checked_add(length)?;
-    let table = TABLE.lock();
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut at = first;
-    while at < end {
-        let (fd, offset, prot, to) = table.file_at(at, end)?;
-        match pieces.last_mut() {
-            Some(last)
-                if Arc::ptr_eq(&last.backing.fd, fd)
-                    && last.backing.offset + last.length == offset
-                    && last.prot == prot =>
-            {
-                last.length += to - at;
-            }
-            _ => pieces.push(Piece {
-                at: at - first,
-                length: to - at,
-                backing: Backing {
-                    fd: Arc::clone(fd),
-                    offset,
-                },
-                prot,
-            }),
-        }
-        at = to;
-    }
-    Some(pieces)
+    TABLE.lock().pieces_kept(first, end)
 }
 
 /// `pieces` of a range, as [`pieces`] gave them, show from `target` on from now on, each
@@ -474,7 +620,7 @@ pub(crate) fn readable(first: u64, length: u64) -> Option<bool> {
 /// As [`readable`], for write access.
 pub(crate) fn writable(first: u64, length: u64) -> Option<bool> {
     let end = first.checked_add(length)?;
-    TABLE.lock().all_have(first, end, libc::PROT_WRITE)
+    TABLE.lock().writable_kept(first, end)
 }
 
 /// Whether a byte of `length` bytes from `first` lies in a registration.
@@ -501,20 +647,7 @@ impl Registration {
     /// bytes are registered over the same file and offset.
     pub(crate) fn new(first: u64, length: u64, backing: Backing) -> Registration {
         let end = first.saturating_add(length);
-        let mut table = TABLE.lock();
-        match table
-            .registered
-            .iter_mut()
-            .find(|r| r.is(first, end, &backing))
-        {
-            Some(r) => r.count += 1,
-            None => table.registered.push(Registered {
-                first,
-                end,
-                backing: backing.clone(),
-                count: 1,
-            }),
-        }
+        TABLE.lock().register(first, end, &backing);
         Registration {
             first,
             end,
@@ -576,16 +709,7 @@ impl Registered {
 impl Drop for Registration {
     /// Counts the registration down, and drops it at the last.
     fn drop(&mut self) {
-        let mut table = TABLE.lock();
-        if let Some(at) =
-            (table.registered.iter()).position(|r| r.is(self.first, self.end, &self.backing))
-        {
-            let r = &mut table.registered[at];
-            r.count -= 1;
-            if r.count == 0 {
-                table.registered.remove(at);
-            }
-        }
+        TABLE.lock().unregister(self.first, self.end, &self.backing);
     }
 }
 
@@ -914,5 +1038,80 @@ mod tests {
         assert!(pieces(base, 0x1000).is_some());
         drop(second);
         assert!(pieces(base, 0x1000).is_none());
+    }
+
+    /// The answers kept are the walk's (module docs, "Answers kept"): over a random sequence of
+    /// records, forgets, protects, registrations and their drops on a table of its own, every
+    /// range asked about after every change answers as the walk does, kept or not; every range
+    /// is asked about before each change, so a kept answer a change should have forgotten shows.
+    #[test]
+    fn answers_kept_are_the_walks_after_every_change() {
+        let files = [file(), file()];
+        let page = 0x1000u64;
+        let base = 0x40_000u64;
+        let mut t = Table::default();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let probes: Vec<(u64, u64)> = (0..24u64)
+            .flat_map(|a| (a..24).step_by(3).map(move |b| (a, b + 1)))
+            .map(|(a, b)| (base + a * page, base + b * page))
+            .collect();
+        let same = |a: &Option<Vec<Piece>>, b: &Option<Vec<Piece>>| match (a, b) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| {
+                        (x.at, x.length, x.backing.offset, x.prot)
+                            == (y.at, y.length, y.backing.offset, y.prot)
+                            && Arc::ptr_eq(&x.backing.fd, &y.backing.fd)
+                    })
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let mut registered: Vec<(u64, u64, Backing)> = Vec::new();
+        for step in 0..400 {
+            for &(first, end) in &probes {
+                let walked = t.walk_pieces(first, end);
+                assert!(
+                    same(&t.pieces_kept(first, end), &walked),
+                    "step {step}: pieces of {first:#x}..{end:#x} kept differ from the walk's"
+                );
+                let walked = t.all_have(first, end, libc::PROT_WRITE);
+                assert_eq!(
+                    t.writable_kept(first, end),
+                    walked,
+                    "step {step}: writable of {first:#x}..{end:#x} kept differs from the walk's"
+                );
+            }
+            let first = base + below(24) * page;
+            let end = (first + (1 + below(8)) * page).min(base + 24 * page);
+            let backing = Backing {
+                fd: Arc::clone(&files[usize::from(below(2) == 1)]),
+                offset: below(64) * page,
+            };
+            let prot =
+                [libc::PROT_READ, READ_WRITE, libc::PROT_NONE][usize::try_from(below(3)).unwrap()];
+            match below(6) {
+                0 | 1 => t.record(first, end, backing, prot, None),
+                2 => t.forget(first, end),
+                3 => t.protect(first, end, prot),
+                4 => {
+                    t.register(first, end, &backing);
+                    registered.push((first, end, backing));
+                }
+                _ => {
+                    if !registered.is_empty() {
+                        let at = usize::try_from(below(registered.len() as u64)).unwrap();
+                        let (first, end, backing) = registered.swap_remove(at);
+                        t.unregister(first, end, &backing);
+                    }
+                }
+            }
+        }
     }
 }

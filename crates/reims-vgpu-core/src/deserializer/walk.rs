@@ -88,6 +88,9 @@ impl<P: Platform> Deserializer<P> {
     ) -> RaiseResult<Decoders<P>> {
         let mut made = Decoders(Vec::new());
         let mut carried: Option<Carried<P>> = None;
+        // With the trace on: the segments decoded, their ns in all and the longest's.
+        let traced = crate::trace::on();
+        let (mut decoded, mut all_ns, mut longest_ns) = (0u64, 0u64, 0u64);
         let mut walked = (|| -> RaiseResult<_> {
             for slot in segments.iter_mut() {
                 // A missing cursor is dereferenced: the process dies after the earlier segments.
@@ -106,6 +109,7 @@ impl<P: Platform> Deserializer<P> {
                 }
                 // `carried` keeps the decoder carried into this segment until the decode
                 // returns, so the fault below reaches it if the decode raises.
+                let before = if traced { crate::trace::now() } else { 0 };
                 carried = self.decode_segment(
                     hold,
                     &mut header,
@@ -114,6 +118,12 @@ impl<P: Platform> Deserializer<P> {
                     command_buffer,
                     &mut made,
                 )?;
+                if traced {
+                    let took = crate::trace::now().saturating_sub(before);
+                    decoded = decoded.saturating_add(1);
+                    all_ns = all_ns.saturating_add(took);
+                    longest_ns = longest_ns.max(took);
+                }
             }
             // A decoder still carried here keeps its encoder open until the caller lets `made` go,
             // after its commit.
@@ -125,6 +135,22 @@ impl<P: Platform> Deserializer<P> {
             // The decoder's lock goes before the walk's raise can end
             let faulted = decoder.lock().fault();
             hold.cleanup_step(&mut walked, faulted)?;
+        }
+        if traced && walked.is_ok() {
+            // segs: segments decoded, encoders made, the encoders made by type 0 to 5, then ns of
+            // all the segments' decodes and of the longest one's
+            let mut values = [0u64; 10];
+            values[0] = decoded;
+            values[1] = u64::try_from(made.0.len()).unwrap_or(u64::MAX);
+            for decoder in &made.0 {
+                let kind = usize::from(decoder.lock().encoder_type()).saturating_add(2);
+                if let Some(v) = values.get_mut(kind).filter(|_| kind < 8) {
+                    *v = v.saturating_add(1);
+                }
+            }
+            values[8] = all_ns;
+            values[9] = longest_ns;
+            crate::trace::event("segs", &values);
         }
         match walked {
             Ok(()) => Ok(made),

@@ -71,6 +71,9 @@ pub struct TaskCore<P: Platform> {
     pub paging_event: Option<P::Event>,
     /// The paging counter (a local task's starts at 1, an isolated task's service's at 0).
     pub paging_counter: AtomicU64,
+    /// The paging-out buffers committed and not yet completed: a host page-in reads the guest's
+    /// pages only where none is (`crate::resources::page_in`).
+    pub pageouts_in_flight: Arc<AtomicU64>,
     /// Whether buffers can be made over address ranges.
     pub supports_buffer_with_address_ranges: bool,
     /// Whether heaps can be made over address ranges.
@@ -191,6 +194,7 @@ impl<P: Platform> TaskCore<P> {
             paging_queue,
             paging_event,
             paging_counter: AtomicU64::new(paging_counter),
+            pageouts_in_flight: Arc::new(AtomicU64::new(0)),
             supports_buffer_with_address_ranges,
             supports_heap_with_address_ranges,
             supports_resource_detach_backing,

@@ -886,6 +886,8 @@ pub struct World {
     library_functions: Mutex<Vec<String>>,
     /// What [`World::on_new`] runs on the next object of a kind, in the order added.
     on_new: Mutex<Vec<(TypeId, Box<dyn Any + Send>)>>,
+    /// Whether the fake IOSurfaces offer lock hints (`IoSurfaces::offers_lock_hints`).
+    pub lock_hints_offered: std::sync::atomic::AtomicBool,
 }
 
 /// A test's model setters for the next object of kind `K` ([`World::on_new`]).
@@ -917,6 +919,7 @@ impl World {
             auto_complete: Mutex::new(None),
             library_functions: Mutex::new(Vec::new()),
             on_new: Mutex::new(Vec::new()),
+            lock_hints_offered: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

@@ -69,9 +69,11 @@ use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::num::ToUsize;
+use crate::platform::device::{Staging, StagingRefused};
 use crate::platform::resource::{GpuResource, Texture};
 use crate::platform::{Handle, Platform};
 use crate::raise::{Kept, RaiseResult, keep_forever};
+use crate::resources::page_in::{self, Fallback, HostPaged, HostRoute};
 use crate::resources::resource::AnyResource;
 use crate::resources::resource::{
     PURGEABLE_EMPTY, PURGEABLE_NON_VOLATILE, PURGEABLE_VOLATILE, Resource, ResourceClass,
@@ -219,6 +221,10 @@ pub struct PagedTexture<P: Platform> {
     pub(crate) texture: P::Texture,
     /// The guest pages, bound at the first paging of a life and dropped by a discard.
     pub(crate) transfer_buffer: Mutex<Option<P::Buffer>>,
+    /// What a page-in copied on the CPU keeps in place of the transfer buffer: the pages it
+    /// read and the range of Metal's space the buffer would hold ([`crate::resources::page_in`]).
+    /// Dropped by a discard, and after the transfer buffer at the last release.
+    pub(crate) host_paged: Mutex<Option<HostPaged>>,
 }
 
 /// The five layouts of a paged texture.
@@ -363,6 +369,7 @@ impl<P: Platform> PagedTexture<P> {
             is_pvrtc: false,
             texture: texture.clone_ref(),
             transfer_buffer: Mutex::new(None),
+            host_paged: Mutex::new(None),
         }
     }
 
@@ -393,8 +400,15 @@ impl<P: Platform> PagedTexture<P> {
         // Trace `tobj`: the guest object whose pages the next `tbuf` imports (4, a texture), its
         // page and its length.
         crate::trace::event("tobj", &[4, u64::from(self.page), self.length]);
-        // The task raises rather than answer nothing.
-        let buffer = task.new_buffer_for_virtual_page(hold, self.page, self.length)?;
+        // A page-in copied on the CPU came first: the buffer it would have made, over the pages it
+        // read, in the range it held. The task raises rather than answer nothing.
+        let kept = self.host_paged.lock().take();
+        let buffer = match kept {
+            Some(k) => {
+                task.new_buffer_for_page_in_runs(hold, self.page, self.length, &k.runs, k.range)?
+            }
+            None => task.new_buffer_for_virtual_page(hold, self.page, self.length)?,
+        };
         // A plain store: a buffer a racing caller stored between the check above and this
         // store is overwritten unreleased, and kept for good with its GPU VA and its guest
         // pages' mapping.
@@ -407,6 +421,7 @@ impl<P: Platform> PagedTexture<P> {
     /// Drops the guest pages and makes the texture volatile; host-valid is kept.
     pub(crate) fn discard(&self, state: &ResourceState) -> RaiseResult<()> {
         drop(self.transfer_buffer.lock().take());
+        drop(self.host_paged.lock().take());
         self.texture.set_purgeable_state(PURGEABLE_VOLATILE)?;
         state.set_is_volatile(true);
         Ok(())
@@ -433,6 +448,116 @@ impl<P: Platform> PagedTexture<P> {
         }
         state.set_host_valid(true);
         Ok(())
+    }
+
+    /// [`prepare`](Self::prepare) by an exec's `route` ([`crate::resources::page_in`]): where the
+    /// route and the texture allow, the guest's bytes are copied now into a staging region, and
+    /// `page` reads them from its buffer at its offset; else the pages are bound as `prepare`
+    /// binds them, and `page` reads the transfer buffer (`None`).
+    pub(crate) fn prepare_routed(
+        &self,
+        hold: Hold<'_>,
+        state: &ResourceState,
+        route: &mut HostRoute,
+        page: impl FnOnce(Option<(&P::Buffer, u64)>) -> RaiseResult<()>,
+    ) -> RaiseResult<()> {
+        self.devolatilize(state)?;
+        if state.host_valid() {
+            return Ok(());
+        }
+        if !state.guest_valid() {
+            log::warn!("preparing a texture whose guest copy is not valid");
+        }
+        if self.texture.protection_options() == 0 {
+            match self.stage(hold, route)? {
+                Some(staged) => {
+                    let Staging {
+                        buffer,
+                        offset,
+                        length,
+                        release,
+                        ..
+                    } = staged;
+                    // The region stays until the paging buffer completes, whatever the encoding does.
+                    route.took(length, release);
+                    page(Some((&buffer, offset)))?;
+                }
+                None => {
+                    self.ensure_physical(hold)?;
+                    page(None)?;
+                }
+            }
+        }
+        state.set_host_valid(true);
+        Ok(())
+    }
+
+    /// A staging region holding this texture's guest bytes, copied now, where `route` and the
+    /// texture allow it ([`crate::resources::page_in`]); `None`, counted, where today's path is to
+    /// run. The pages are those a first page-in of the life walked and kept, else walked now as
+    /// the transfer buffer walks them (raised as it raises), and kept with a hold of the range the
+    /// buffer would take.
+    fn stage(&self, hold: Hold<'_>, route: &HostRoute) -> RaiseResult<Option<Staging<P>>> {
+        if !route.open() {
+            route.fell_back(Fallback::Unavailable);
+            return Ok(None);
+        }
+        let held = self.transfer_buffer.lock().is_some();
+        if let Some(why) = page_in::inner(held, self.length) {
+            route.fell_back(why);
+            return Ok(None);
+        }
+        let Some(task) = self.task.upgrade() else {
+            crate::fatal!(DeathKind::GoneTaskPages)
+        };
+        let kept = self.host_paged.lock().as_ref().map(|k| k.runs.clone());
+        let first = kept.is_none();
+        let runs = match kept {
+            Some(runs) => runs,
+            None => match task.page_in_runs(hold, self.page, self.length)? {
+                Some(runs) => runs,
+                None => {
+                    route.fell_back(Fallback::NoHostAddress);
+                    return Ok(None);
+                }
+            },
+        };
+        let staging = match task.page_in_staging(self.length) {
+            Ok(staging) => staging,
+            Err(StagingRefused::Full) => {
+                route.fell_back(Fallback::StagingFull);
+                return Ok(None);
+            }
+            Err(StagingRefused::Unavailable) => {
+                route.fell_back(Fallback::Unavailable);
+                return Ok(None);
+            }
+        };
+        if first {
+            let Some(range) = task.hold_buffer_range(self.length) else {
+                route.fell_back(Fallback::Unavailable);
+                return Ok(None);
+            };
+            let paged = HostPaged {
+                runs: runs.clone(),
+                range,
+            };
+            // A racing page-in's hold is kept for good, as a raced transfer buffer is.
+            if let Some(raced) = self.host_paged.lock().replace(paged) {
+                keep_forever(raced, Kept::MetalNumbering);
+            }
+        }
+        // Trace `hobj`: a page-in copied on the CPU (4, a texture), its page and its length.
+        crate::trace::event("hobj", &[4, u64::from(self.page), self.length]);
+        let length = staging.length.min(runs.length());
+        #[allow(unsafe_code)] // architecture 17.3: the platform's staging memory
+        // SAFETY: the region is `staging.length` bytes at `staging.host`, the platform's own
+        // memory, which nothing else writes or reads on the CPU until its release drops.
+        let into = unsafe {
+            std::slice::from_raw_parts_mut(staging.host.as_ptr::<u8>(), length.to_usize())
+        };
+        task.copy_page_in_runs(&runs, into);
+        Ok(Some(staging))
     }
 
     /// Host to guest: page down unless guest-valid. Never devolatilizes. A protected texture is
@@ -487,6 +612,29 @@ impl<P: Platform> ResourceClass<P> for TextureResource<P> {
             TextureLayout::DualPlaneCompute(_) => Ok(()),
             TextureLayout::SharedSingle(l) => l.prepare(hold, paged, state, encoder),
             TextureLayout::SharedDual(l) => l.prepare(hold, paged, state, encoder),
+        }
+    }
+
+    fn prepare_in_encoder_routed(
+        &self,
+        hold: Hold<'_>,
+        this: &Resource<P>,
+        encoder: Option<&P::BlitEncoder>,
+        route: &mut HostRoute,
+    ) -> RaiseResult<()> {
+        match &self.layout {
+            TextureLayout::SinglePlane(l) => {
+                l.prepare_routed(hold, &self.paged, &this.state, encoder, route)
+            }
+            // The XR10 layout pages by compute only.
+            TextureLayout::DualPlaneCompute(_) => self.prepare_in_encoder(hold, this, encoder),
+            // The other blit layouts take today's path, counted where a page-in is due.
+            _ => {
+                if self.needs_prepare(this) {
+                    route.fell_back(Fallback::Layout);
+                }
+                self.prepare_in_encoder(hold, this, encoder)
+            }
         }
     }
 

@@ -173,6 +173,9 @@ pub enum DeathKind {
     SyncWithoutFifoEvent,
     /// An exec that paged resources in has no paging event to wait on.
     SyncWithoutPagingEvent,
+    /// A host page-in reads a guest page through a NULL host address (its walk refuses one
+    /// first, so never).
+    PageInHostReadNull,
     /// A surface released that the cache does not hold.
     UnknownSurface,
     /// A surface released that is not the one the cache holds.
@@ -199,6 +202,7 @@ impl DeathKind {
             DeathKind::NoBlitOutPipeline => "gpu_task.blit.out_pipeline",
             DeathKind::SyncWithoutFifoEvent => "gpu_task.sync.fifo_event",
             DeathKind::SyncWithoutPagingEvent => "gpu_task.sync.paging_event",
+            DeathKind::PageInHostReadNull => "gpu_task.page_in.host_read_null",
             DeathKind::UnknownSurface => "gpu_task.surface.unknown",
             DeathKind::WrongSurface => "gpu_task.surface.wrong",
             DeathKind::NoComputePipeline => "gpu_task.compute_info.pipeline",
@@ -218,9 +222,10 @@ impl DeathKind {
     pub const fn site(self) -> DeathSite {
         use crate::raise::death::DeathKind as Fault;
         let kind = match self {
-            DeathKind::NotSetUp | DeathKind::NullTaskRoot | DeathKind::NullReply => {
-                Fault::NullDeref
-            }
+            DeathKind::NotSetUp
+            | DeathKind::NullTaskRoot
+            | DeathKind::NullReply
+            | DeathKind::PageInHostReadNull => Fault::NullDeref,
             DeathKind::ShortRecords => Fault::OutOfBounds,
             DeathKind::UnknownSurface | DeathKind::WrongSurface | DeathKind::Unsupported(_) => {
                 Fault::Abort

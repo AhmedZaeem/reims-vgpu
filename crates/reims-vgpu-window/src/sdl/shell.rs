@@ -449,7 +449,8 @@ impl Shell {
             return;
         };
         let insets = os::insets(self);
-        let layout = geometry::layout(bounds, density, insets, self.window.mode());
+        let scaling = crate::env::settings().scaling;
+        let layout = geometry::layout_with(bounds, density, insets, self.window.mode(), scaling);
         if layout != self.layout || density.to_bits() != self.density.to_bits() {
             log::debug!(
                 target: "reims_vgpu_window",

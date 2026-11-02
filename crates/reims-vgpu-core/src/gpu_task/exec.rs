@@ -172,7 +172,17 @@ impl<P: Platform> GpuTask<P> {
         gpu_completion: u64,
         reply: &Reply<(u32, Option<Vec<u8>>, u32)>,
     ) {
+        // With the trace on, where the job's time goes: each phase's end, from its start.
+        let traced = crate::trace::on();
+        let started = crate::trace::now();
+        let mut marks = [0u64; 7];
+        let mut mark = |at: usize| {
+            if traced && let Some(m) = marks.get_mut(at) {
+                *m = crate::trace::now().saturating_sub(started);
+            }
+        };
         let _lock = self.task_lock(Access::Shared);
+        mark(0);
         if let Err(t) = self.ensure_object_list_mapped(hold) {
             log::warn!("task {}: exec refused: {}", self.id(), exception(&t));
             reply.call((2, None, 0));
@@ -207,6 +217,7 @@ impl<P: Platform> GpuTask<P> {
             } else {
                 event.as_ref()
             };
+            mark(1);
             let sync = self.prepare_resources(
                 hold,
                 resources,
@@ -214,11 +225,13 @@ impl<P: Platform> GpuTask<P> {
                 fifo_event_value_in,
                 &mut shared_texture_backing_ids,
             )?;
+            mark(2);
             let command_queue = self.command_queue.lock().as_ref().map(Handle::clone_ref);
             let command_buffer = match &command_queue {
                 Some(q) => q.command_buffer(OnFault::Return)?,
                 None => None,
             };
+            mark(3);
             if sync.needs_sync {
                 let paging_event = &self.core().paging_event;
                 if paging_event.is_none() {
@@ -239,6 +252,7 @@ impl<P: Platform> GpuTask<P> {
             // Held past the commit, to the end of the exec (`Decoders`).
             let _decoders =
                 deserializer.decode_segments(hold, &mut cursors, command_buffer.as_ref())?;
+            mark(4);
             let this = Arc::clone(self);
             let needs_complete = sync.needs_complete;
             // The completion runs as the task's code, and not at all once the task has ended.
@@ -257,6 +271,7 @@ impl<P: Platform> GpuTask<P> {
             if let Some(b) = &command_buffer {
                 b.commit(OnFault::Return)?;
             }
+            mark(5);
             let complete = CompleteSync {
                 needs_complete: sync.needs_complete,
                 event: complete_event,
@@ -270,8 +285,18 @@ impl<P: Platform> GpuTask<P> {
                 });
                 self.complete_resources(hold, resources, complete, synced)?;
             }
+            mark(6);
             Ok(())
         })();
+        if traced {
+            // execph: task id, then ns from the job's start to: its task lock taken, its object
+            // lists mapped and checks done, its resources paged in, its command buffer made, its
+            // commands decoded, its commit, its paging out (0: not reached)
+            let mut values = [0u64; 8];
+            values[0] = u64::from(self.id());
+            values[1..].copy_from_slice(&marks);
+            crate::trace::event("execph", &values);
+        }
         if let Err(t) = executed {
             log::warn!("task {}: exec faulted: {}", self.id(), exception(&t));
             reply.call((2, None, 0));

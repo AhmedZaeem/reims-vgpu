@@ -58,6 +58,21 @@ pub trait IoSurfaces<P: Platform>: Send + Sync {
     /// The `-description` of the dictionary `spec` describes, for the debug line that names the
     /// dictionary `IOSurfaceCreate` refused.
     fn describe(&self, spec: &SurfaceSpec) -> String;
+    /// Whether the platform can keep what the GPU writes into the IOSurface device's surfaces in
+    /// copies of its own and write it into their memory only when the CPU locks them (the
+    /// device's lock hints, `crate::iosurface`). `false` (the default): every GPU write reaches
+    /// the memory as the command completes, as on Metal, whose memory is the GPU's.
+    fn offers_lock_hints(&self) -> bool {
+        false
+    }
+    /// The guest promised to lock a surface before its CPU reads what the GPU wrote there: from
+    /// now on the platform may keep the GPU's writes to the surfaces the device maps until a
+    /// lock of them (`Surface::lock`) or [`synchronize_lock_hinted`](Self::synchronize_lock_hinted).
+    /// Called at most once, and only where [`offers_lock_hints`](Self::offers_lock_hints).
+    fn enable_lock_hints(&self) {}
+    /// Writes what the GPU wrote and the platform kept into every lock-hinted surface's memory,
+    /// returning once it is there: a guest's lock of a surface. Nothing by default.
+    fn synchronize_lock_hinted(&self) {}
 }
 
 /// The dictionary `-createSurfaceDictionaryWithDescriptor:hostData:` builds, key by key. Integer

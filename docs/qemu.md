@@ -427,7 +427,9 @@ How it uses the API:
   - vendor 0x106b, device 0xeeef (ours: no Apple device has it), class
     0x0880 (system peripheral);
   - BAR 0, 64 KiB of 32-bit memory, with the IOSurface host device's
-    registers at 0x1000 to 0x1030, as in vmapple's region; an 8-byte
+    registers at 0x1000 to 0x1030, as in vmapple's region, and, where the
+    library offers lock hints, ours at 0x1038 (synchronize) and 0x1040
+    (lock hints on) (`crates/reims-vgpu-core/src/iosurface.rs`); an 8-byte
     access passes whole, since the ring's and the descriptor table's bases
     are guest physical addresses that may lie above 4 GiB;
   - one MSI vector, notified from a bottom half the IOSurface device's

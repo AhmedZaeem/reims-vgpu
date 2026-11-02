@@ -10,8 +10,11 @@
 //!   per second, and the longest time between two of them.
 //! - *window*, for a display made with a window: the frames its sink drew, per second, and the
 //!   longest time between two.
+//! - *made*, where the window's smooth motion made frames in the period
+//!   (`REIMS_VGPU_WINDOW_SMOOTH`): those of the window's frames it made between the guest's, per
+//!   second, which *window* counts too. The frames it keeps to make them from count nowhere.
 //! - *window GPU*: the GPU time of the sink's draws, as the sink measures it, the mean and the
-//!   longest; `-` while the sink has reported none. The Vulkan platform's sink measures it (its
+//!   longest; `-` while the sink has reported none. A made frame's is not measured. The Vulkan platform's sink measures it (its
 //!   command buffers' GPU end less their start, as the runtime answers them), on either OS; the
 //!   Metal platform's does not.
 //!
@@ -126,6 +129,8 @@ pub(crate) struct DisplayStats {
     guest: Presents,
     /// The window's draws.
     drawn: Presents,
+    /// Those of them smooth motion made.
+    made: Presents,
     /// The window's GPU times.
     gpu: GpuTimes,
     /// When the period of the next report started.
@@ -142,6 +147,7 @@ impl DisplayStats {
             clock,
             guest: Presents::new(),
             drawn: Presents::new(),
+            made: Presents::new(),
             gpu: GpuTimes::default(),
             since,
         }
@@ -155,6 +161,20 @@ impl DisplayStats {
     /// The window's sink drew a frame.
     pub(crate) fn window_present(&self) {
         self.drawn.record(mono_now(&*self.clock));
+    }
+
+    /// The window's sink drew a frame smooth motion made: a window frame, and a made one.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "vulkan")),
+        expect(
+            dead_code,
+            reason = "only the Vulkan platform's sink makes frames, on Linux"
+        )
+    )]
+    pub(crate) fn window_made(&self) {
+        let now = mono_now(&*self.clock);
+        self.drawn.record(now);
+        self.made.record(now);
     }
 
     /// One of the window's draws took `gpu` of GPU time.
@@ -196,6 +216,10 @@ impl DisplayStats {
                         millis(max)
                     );
                 }
+            }
+            let (made, _) = self.made.take(now);
+            if made > 0 && seconds > 0.0 {
+                let _ = write!(line, "; made {:.1}/s", made as f64 / seconds);
             }
         }
         line

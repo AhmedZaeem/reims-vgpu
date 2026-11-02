@@ -13,6 +13,8 @@ mod dma_buf;
 mod files;
 mod hints;
 mod import;
+mod lock_hints;
+pub mod nis;
 mod surface;
 mod threads;
 mod vm;
@@ -37,7 +39,7 @@ pub(crate) use import::{
 };
 pub(crate) use surface::{
     base_views_pages, own_alias, plane_at, plane_shape, recorded_mut, surface_memory_hold,
-    ycbcr_matrix,
+    write_back_lock_hinted, ycbcr_matrix,
 };
 pub(crate) use vm::allocate_aliasable;
 #[cfg(test)]

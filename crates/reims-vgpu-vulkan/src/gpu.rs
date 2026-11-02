@@ -33,6 +33,7 @@ mod frame_cost;
 pub mod icb;
 pub mod metal_space;
 pub mod no_texture;
+pub mod page_in;
 #[cfg(test)]
 mod paging_discard;
 pub mod predication;

@@ -12,6 +12,12 @@
 //! ([`VulkanTarget`]), as `crate::present` says: made at the first draw, tried again after
 //! [`RETRY`] where no image came in time, made again where one ends.
 //!
+//! In smooth motion (`crate::smooth`, `REIMS_VGPU_WINDOW_SMOOTH`) it holds a [`Smooth`]: every
+//! draw goes through [`Presenter::draw_smooth`], with whether a real frame came, and while frames
+//! are generated it draws again at the next refresh of [`SMOOTH_REFRESH_HZ`] (or
+//! `REIMS_VGPU_WINDOW_REFRESH`'s rate), with nothing new. A key going down shuts the gate, and
+//! Ctrl+Alt+M turns smooth motion off and on again ([`Surface::toggle_smooth`]).
+//!
 //! Requests that come while it draws fold into one: it draws the latest frame once more. It
 //! copies the sink out of the window's lock before asking it, and holds no lock of the window's
 //! while it draws.
@@ -22,6 +28,7 @@
 //! Nothing joins it, and the window's end waits for nothing.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ash::vk;
 use reims_vgpu_core::rt::spawn_named;
@@ -32,9 +39,15 @@ use sdl3_sys::everything::{SDL_Vulkan_CreateSurface, SDL_Window};
 use crate::geometry::Layout;
 use crate::handle::Window;
 use crate::present::{Presenter, Presenting, RETRY, VulkanTarget};
+use crate::smooth::{Mode, Smooth};
+use reims_vgpu_core::platform::os::MonoTime;
 
 /// The render thread's stack.
 const STACK: usize = 512 * 1024;
+
+/// The refresh rate smooth motion draws generated frames at, where `REIMS_VGPU_WINDOW_REFRESH`
+/// names none.
+const SMOOTH_REFRESH_HZ: f64 = 60.0;
 
 /// What draws a display's current frame into a window: `reims-vgpu`'s, over the display, which it
 /// holds weakly.
@@ -107,14 +120,24 @@ struct SurfaceState {
     visible: bool,
     /// Something new to show: a frame, a layout, the window showing again.
     dirty: bool,
+    /// The guest's frames presented so far.
+    frames: u64,
+    /// When a key last went down in the window.
+    key: Option<MonoTime>,
+    /// How many times smooth motion's hotkey was pressed.
+    toggles: u64,
     /// The window has ended: the render thread ends.
     closed: bool,
 }
 
-/// A draw the render thread takes: SDL's window and the layout.
+/// A draw the render thread takes: SDL's window and the layout, and the surface's frame count,
+/// last key and hotkey count as they stood.
 struct Work {
     target: Target,
     layout: Layout,
+    frames: u64,
+    key: Option<MonoTime>,
+    toggles: u64,
 }
 
 impl SurfaceState {
@@ -124,11 +147,23 @@ impl SurfaceState {
         if !(self.dirty && self.visible) {
             return None;
         }
+        let work = self.now()?;
+        self.dirty = false;
+        Some(work)
+    }
+
+    /// A draw of what stands now, new or not, once the window and the layout are there.
+    fn now(&self) -> Option<Work> {
         let (Some(target), Some(layout)) = (self.target, self.layout) else {
             return None;
         };
-        self.dirty = false;
-        Some(Work { target, layout })
+        Some(Work {
+            target,
+            layout,
+            frames: self.frames,
+            key: self.key,
+            toggles: self.toggles,
+        })
     }
 
     /// The draw to make again after one that had no image in time: the newest, else the same,
@@ -183,9 +218,30 @@ impl Surface {
         });
     }
 
-    /// The guest presented a frame: it is drawn.
+    /// Something changed in the frame: it is drawn.
     pub(crate) fn request_draw(&self) {
         self.update(|s| s.dirty = true);
+    }
+
+    /// The guest presented a frame: it is drawn, and counted.
+    pub(crate) fn request_frame(&self) {
+        self.update(|s| {
+            s.dirty = true;
+            s.frames = s.frames.wrapping_add(1);
+        });
+    }
+
+    /// A key went down in the window at `at`: no frame is generated for a while after.
+    pub(crate) fn key_down(&self, at: MonoTime) {
+        self.state.lock().key = Some(at);
+    }
+
+    /// Smooth motion's hotkey was pressed: it turns off, or on again.
+    pub(crate) fn toggle_smooth(&self) {
+        self.update(|s| {
+            s.toggles = s.toggles.wrapping_add(1);
+            s.dirty = true;
+        });
     }
 
     /// The window's end: the render thread ends.
@@ -194,8 +250,9 @@ impl Surface {
     }
 
     /// Waits for the next draw; `None` at the window's end. `retry` asks for the last draw
-    /// again after [`RETRY`], where nothing newer comes first.
-    fn next(&self, retry: Option<Work>) -> Option<Work> {
+    /// again after [`RETRY`], where nothing newer comes first; `at` asks for a draw of what
+    /// stands then, while the window is shown, where nothing newer comes first.
+    fn next(&self, retry: Option<Work>, mut at: Option<MonoTime>) -> Option<Work> {
         let mut state = self.state.lock();
         if let Some(work) = retry
             && !state.closed
@@ -215,7 +272,26 @@ impl Surface {
             if let Some(work) = state.take() {
                 return Some(work);
             }
-            self.wake.wait(&mut state);
+            match at {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(super::now());
+                    if self.wake.wait_for(&mut state, left).timed_out() {
+                        if state.closed {
+                            return None;
+                        }
+                        if let Some(work) = state.take() {
+                            return Some(work);
+                        }
+                        if state.visible
+                            && let Some(work) = state.now()
+                        {
+                            return Some(work);
+                        }
+                        at = None;
+                    }
+                }
+                None => self.wake.wait(&mut state),
+            }
         }
     }
 }
@@ -237,7 +313,12 @@ fn run(window: &Window) {
     let surface = window.surface();
     let mut presenting = Presenting::default();
     let mut retry = None;
-    while let Some(work) = surface.next(retry.take()) {
+    let settings = crate::env::settings();
+    let refresh = Duration::from_secs_f64(1.0 / settings.refresh_hz.unwrap_or(SMOOTH_REFRESH_HZ));
+    let mut smooth = Smooth::new(settings.smooth, super::now(), refresh);
+    let (mut frames, mut key, mut toggles) = (0, None, 0);
+    let mut at = None;
+    while let Some(work) = surface.next(retry.take(), at.take()) {
         if presenting.needs_presenter() {
             // The sink is copied out of the window's lock: none is held while it answers.
             let Some(sink) = window.sink() else {
@@ -246,7 +327,48 @@ fn run(window: &Window) {
             presenting.make(|| sink.presenter(&work.target));
         }
         let cursor = window.drawn_cursor();
-        if presenting.draw(work.layout.drawable, work.layout.pixels, cursor.as_ref()) {
+        let layout = &work.layout;
+        if work.toggles.wrapping_sub(toggles) % 2 == 1 {
+            smooth.toggle();
+        }
+        toggles = work.toggles;
+        if work.key != key
+            && let Some(down) = work.key
+        {
+            smooth.key_pressed(down);
+        }
+        key = work.key;
+        let real = work.frames != frames;
+        frames = work.frames;
+        let again = match (smooth.mode(), layout.guest) {
+            (Mode::Off, _) | (_, None) => presenting.draw_with(
+                layout.drawable,
+                layout.pixels,
+                cursor.as_ref(),
+                layout.scaled,
+            ),
+            (_, Some(guest)) => {
+                let now = super::now();
+                let draw = smooth.draw(real, now);
+                let (again, motion) = presenting.draw_smooth(
+                    layout.drawable,
+                    layout.pixels,
+                    cursor.as_ref(),
+                    layout.scaled,
+                    (guest, draw),
+                );
+                if let Some(motion) = motion {
+                    smooth.measured(motion);
+                }
+                if let Some(line) = smooth.report(now) {
+                    log::info!(target: "reims_vgpu_window::smooth", "smooth motion: {line}");
+                }
+                at = smooth.next_draw(draw.show, now);
+                again
+            }
+        };
+        if again {
+            at = None;
             retry = Some(work);
         }
     }
@@ -312,8 +434,8 @@ mod tests {
         surface.set_layout(a_layout());
         assert!(surface.state.lock().take().is_none());
         surface.request_draw();
-        let work = surface.next(None).unwrap();
-        let again = surface.next(Some(work)).unwrap();
+        let work = surface.next(None, None).unwrap();
+        let again = surface.next(Some(work), None).unwrap();
         assert_eq!(
             again.layout,
             a_layout(),
@@ -323,7 +445,31 @@ mod tests {
         surface.set_visible(true);
         assert!(surface.state.lock().take().is_some());
         surface.close();
-        assert!(surface.next(None).is_none());
+        assert!(surface.next(None, None).is_none());
+    }
+
+    /// Smooth motion's refresh: a draw asked for at a time gives what stands then where nothing
+    /// newer comes, with the frame count, the last key and the hotkey count as they stood; a
+    /// hidden window gives none, and waits.
+    #[test]
+    fn a_refresh_draws_what_stands() {
+        let surface = Surface::new();
+        surface.set_target(a_target());
+        surface.set_layout(a_layout());
+        surface.set_visible(true);
+        surface.request_frame();
+        surface.key_down(MonoTime::from_nanos(5));
+        surface.toggle_smooth();
+        let first = surface.next(None, None).unwrap();
+        assert_eq!(
+            (first.frames, first.key, first.toggles),
+            (1, Some(MonoTime::from_nanos(5)), 1)
+        );
+        let refresh = surface.next(None, Some(super::super::now())).unwrap();
+        assert_eq!((refresh.frames, refresh.layout), (1, a_layout()));
+        surface.set_visible(false);
+        surface.close();
+        assert!(surface.next(None, Some(super::super::now())).is_none());
     }
 
     /// A draw that had no image in time is not made again while the window is hidden: it is
@@ -342,6 +488,9 @@ mod tests {
         let work = Work {
             target: a_target(),
             layout: a_layout(),
+            frames: 0,
+            key: None,
+            toggles: 0,
         };
         s.visible = false;
         assert!(s.retake(work).is_none(), "hidden, it does not");

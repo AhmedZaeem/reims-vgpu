@@ -200,6 +200,9 @@ pub(super) fn pinned() -> Vec<std::ops::Range<u64>> {
     joined
 }
 
+/// NVIDIA's PCI vendor ID, whose driver [`learn_view_imports`] does not probe.
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
 /// Whether a device of the process imports by pointer only pages mapped from their files: learned
 /// of each device as it is made ([`learn_view_imports`]), and set where any refuses a view through
 /// dma-bufs. From then on views are mapped from their files (`super::vm`'s module docs, "Imports
@@ -372,9 +375,25 @@ pub(crate) fn pages_from_files(at: NonNull<u8>, length: u64) -> Pinned {
 /// where it pins the pointer's pages and imports no foreign dma-buf (NVIDIA's 615 driver, measured
 /// 2026-10-27, `super::vm`'s module docs, "Imports of views"). Nothing is learned where the view is
 /// not mapped through dma-bufs (udmabuf not the process's): no import then needs it.
+///
+/// NVIDIA's driver is not probed: it refuses the view (measured above), and the runtime's copy
+/// of a refused view leaves the driver refusing every later import by pointer of the process
+/// with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (615.78.08, RTX A5000 Laptop GPU, measured 2026-10-30:
+/// the first-move check's anonymous pages, then every IOSurface, copied rather than imported).
+/// Views are mapped from their files from the start there.
 pub(crate) fn learn_view_imports(device: &rt::Device) {
     use reims_vgpu_core::platform::os::vm::HostVm as _;
     if IMPORTS_NEED_FILES.load(Ordering::Relaxed) {
+        return;
+    }
+    if device.properties().vendor_id == NVIDIA_VENDOR_ID {
+        log::info!(
+            target: "reims_vgpu_vulkan::os",
+            "{}: views of guest pages are mapped from their files without a probe (NVIDIA)",
+            device.properties().name
+        );
+        IMPORTS_NEED_FILES.store(true, Ordering::Relaxed);
+        budget::warn_if_imports_short();
         return;
     }
     let vm = super::LinuxVm::new();

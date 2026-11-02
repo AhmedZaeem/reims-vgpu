@@ -326,6 +326,35 @@ impl rt::DirtyPages for ImportDirty {
         self.shared.log.wait(stamp.0, &LinuxClock)
     }
 
+    /// Asked on the runtime's scheduler thread, where a wait would hold back every submission:
+    /// answered from the log's published stamp at once (`DirtyLog::published_now`).
+    fn published(&self, stamp: rt::DirtyStamp) -> bool {
+        self.shared.log.published_now(stamp.0)
+    }
+
+    /// Every import of a device answers from the device's one log (`Shared::log`): its stamps,
+    /// its writers and each granule's watch count are the log's, so a continuous watch begun
+    /// through one import is another's over the same guest pages too.
+    fn log_identity(&self) -> Option<u64> {
+        Some(Arc::as_ptr(&self.shared.log) as u64)
+    }
+
+    /// On request where the import's pointer lies in a surface lock hints cover
+    /// (`super::lock_hints`): the guest locks such a surface before its CPU reads what the GPU
+    /// wrote, and the platform asks for the write-back then. Eager elsewhere.
+    fn write_back(&self) -> rt::WriteBack {
+        match super::lock_hints::covers(self.shared.at) {
+            true => rt::WriteBack::OnRequest,
+            false => rt::WriteBack::Eager,
+        }
+    }
+
+    /// The runtime may hold a gated command buffer, alone, until its stamp is published, as long
+    /// as the log's own wait is bounded.
+    fn publication_hold(&self) -> Option<std::time::Duration> {
+        Some(reims_vgpu_core::memory::dirty::WAIT_TIMEOUT)
+    }
+
     fn changed(&self, since: rt::DirtyStamp, out: &mut Vec<Range<u64>>) {
         self.changed_by(since.0, None, out);
     }

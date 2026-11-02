@@ -103,6 +103,9 @@ const CHUNK_PAGES: usize = 1 << CHUNK_SHIFT;
 const CHUNK_GRANULES: usize = CHUNK_PAGES >> GRANULE_SHIFT;
 /// The stamp of a page no import watches: written at every stamp.
 const UNKNOWN: DirtyStamp = DirtyStamp::MAX;
+/// The granule parts [`DirtyLog::end`] stamps together ([`DirtyLog::stamp_batch`]): their stamps,
+/// 16 KiB at most, stay in a core's L1 between their read and their raise.
+const STAMP_BATCH: usize = 32;
 /// How long [`DirtyLog::wait`] waits for a publication: about half a frame at 120 Hz. A harvest
 /// takes well under a millisecond, so only a host blocked behind the waiter's own chain reaches
 /// it.
@@ -180,6 +183,11 @@ struct Ram {
 struct State {
     /// The watched runs of the harvest in flight, as [`DirtyLog::begin`] gave them.
     in_flight: Option<Vec<Range<u64>>>,
+    /// The last harvest's runs, kept for the next one's.
+    spare: Vec<Range<u64>>,
+    /// A bit for each granule of the table, `slot * CHUNK_GRANULES + granule`, set while it is
+    /// watched: what [`DirtyLog::begin`] reads, in place of every chunk's watches.
+    watched: Vec<u64>,
     stalls: u64,
     refused: u64,
     watched_granules: u64,
@@ -286,7 +294,10 @@ impl DirtyLog {
             pending_count: AtomicUsize::new(0),
             pending: Mutex::new(Vec::new()),
             next_pending: AtomicU64::new(0),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                watched: vec![0; slots.saturating_mul(CHUNK_GRANULES).div_ceil(64)],
+                ..State::default()
+            }),
             cond: Condvar::new(),
             named_lock: Mutex::new(()),
             wanted: Mutex::new(Some(wanted)),
@@ -295,7 +306,14 @@ impl DirtyLog {
 
     /// Walks `pages` (guest page numbers) a chunk at a time: `f(first, end, slot)`, with the
     /// table's slot of the chunk holding `first..end`, or `None` for pages outside the RAM.
-    fn walk(&self, pages: Range<u64>, mut f: impl FnMut(u64, u64, Option<&Slot>)) {
+    fn walk<'a>(&'a self, pages: Range<u64>, mut f: impl FnMut(u64, u64, Option<&'a Slot>)) {
+        self.walk_slots(pages, |first, end, slot| {
+            f(first, end, slot.and_then(|i| self.slots.get(i)));
+        });
+    }
+
+    /// [`DirtyLog::walk`], with the index of the table's slot in place of the slot.
+    fn walk_slots(&self, pages: Range<u64>, mut f: impl FnMut(u64, u64, Option<usize>)) {
         let mut p = pages.start;
         while p < pages.end {
             match self
@@ -309,7 +327,7 @@ impl DirtyLog {
                     let slot = r.first_slot.saturating_add(
                         ((p >> CHUNK_SHIFT).saturating_sub(r.first_page >> CHUNK_SHIFT)).to_usize(),
                     );
-                    f(p, end, self.slots.get(slot));
+                    f(p, end, (slot < self.slots.len()).then_some(slot));
                     p = end;
                 }
                 None => {
@@ -362,6 +380,16 @@ impl DirtyLog {
     /// when it is not and the caller must take every page as written (module docs).
     pub fn wait(&self, stamp: DirtyStamp, clock: &impl Clock) -> bool {
         self.wait_for(stamp, clock, WAIT_TIMEOUT)
+    }
+
+    /// Whether `stamp` is published now, as [`DirtyLog::wait`] answers once it returns, without
+    /// waiting: false tells the host it is wanted, so a later ask finds it sooner.
+    pub fn published_now(&self, stamp: DirtyStamp) -> bool {
+        if self.published.load(Ordering::Acquire) >= stamp {
+            return true;
+        }
+        self.want(stamp);
+        false
     }
 
     fn refusing(&self) -> bool {
@@ -452,7 +480,7 @@ impl DirtyLog {
         let fresh = self.started.load(Ordering::SeqCst).saturating_add(1);
         let mut added = 0u64;
         for run in runs {
-            self.each_granule(run, |this, slot, first, g| {
+            self.each_granule(run, |this, slot, first, g, bit| {
                 let c = DirtyLog::chunk_of(slot, first);
                 let Some(w) = c.watches.get(g) else { return };
                 if w.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -460,6 +488,7 @@ impl DirtyLog {
                     // watched is in memory before the watch ([`host_wrote`]).
                     WATCHED_GRANULES.fetch_add(1, Ordering::SeqCst);
                     this.set_granule(c, g, fresh);
+                    set_bit(&mut s.watched, bit, true);
                     added = added.saturating_add(1);
                 }
             });
@@ -473,7 +502,7 @@ impl DirtyLog {
         let mut s = self.state.lock();
         let mut removed = 0u64;
         for run in runs {
-            self.each_granule(run, |this, slot, _, g| {
+            self.each_granule(run, |this, slot, _, g, bit| {
                 let Some(c) = slot.get() else {
                     return;
                 };
@@ -485,6 +514,7 @@ impl DirtyLog {
                 w.store(n.saturating_sub(1), Ordering::Relaxed);
                 if n == 1 {
                     this.set_granule(c, g, UNKNOWN);
+                    set_bit(&mut s.watched, bit, false);
                     WATCHED_GRANULES.fetch_sub(1, Ordering::SeqCst);
                     removed = removed.saturating_add(1);
                 }
@@ -493,16 +523,23 @@ impl DirtyLog {
         s.watched_granules = s.watched_granules.saturating_sub(removed);
     }
 
-    /// Calls `f(self, slot, first page, granule index in the chunk)` for each granule of the RAM
-    /// that `run` touches, once per run.
-    fn each_granule(&self, run: &Range<u64>, mut f: impl FnMut(&DirtyLog, &Slot, u64, usize)) {
-        self.walk(pages(run), |first, end, slot| {
-            let Some(slot) = slot else { return };
+    /// Calls `f(self, slot, first page, granule index in the chunk, granule's bit in the
+    /// watched bitmap)` for each granule of the RAM that `run` touches, once per run.
+    fn each_granule(
+        &self,
+        run: &Range<u64>,
+        mut f: impl FnMut(&DirtyLog, &Slot, u64, usize, usize),
+    ) {
+        self.walk_slots(pages(run), |first, end, index| {
+            let Some((index, slot)) = index.and_then(|i| Some((i, self.slots.get(i)?))) else {
+                return;
+            };
             let chunk_mask = (1u64 << CHUNK_SHIFT) - 1;
             let g_first = ((first & chunk_mask) >> GRANULE_SHIFT).to_usize();
             let g_last = ((end.saturating_sub(1) & chunk_mask) >> GRANULE_SHIFT).to_usize();
             for g in g_first..=g_last {
-                f(self, slot, first, g);
+                let bit = index.saturating_mul(CHUNK_GRANULES).saturating_add(g);
+                f(self, slot, first, g, bit);
             }
         });
     }
@@ -724,17 +761,24 @@ impl DirtyLog {
             .started
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        for c in self.slots.iter().filter_map(OnceLock::get) {
-            for (g, w) in c.watches.iter().enumerate() {
-                if w.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                let start =
-                    (c.first_page.saturating_add((g << GRANULE_SHIFT).to_u64())) << PAGE_SHIFT;
+        for (i, &word) in s.watched.iter().enumerate() {
+            each_bit(word, |b| {
+                let bit = i.saturating_mul(64).saturating_add(b);
+                let slot = bit >> (CHUNK_SHIFT - GRANULE_SHIFT);
+                // The slot's chunk: its range's first, and as many on as the slot is.
+                let Some(r) = self.ram.iter().rev().find(|r| r.first_slot <= slot) else {
+                    return;
+                };
+                let chunk = (r.first_page >> CHUNK_SHIFT)
+                    .saturating_add(slot.saturating_sub(r.first_slot).to_u64());
+                let g = (bit & (CHUNK_GRANULES - 1)).to_u64();
+                let start = ((chunk << CHUNK_SHIFT) | (g << GRANULE_SHIFT)) << PAGE_SHIFT;
                 push_joined(watched, start..start.saturating_add(GRANULE));
-            }
+            });
         }
-        s.in_flight = Some(watched.clone());
+        let mut runs = std::mem::take(&mut s.spare);
+        runs.clone_from(watched);
+        s.in_flight = Some(runs);
         Some(stamp)
     }
 
@@ -758,17 +802,25 @@ impl DirtyLog {
                 return false;
             }
             let mut words = written.iter();
+            let mut batch = Vec::with_capacity(STAMP_BATCH.saturating_add(1));
             for run in runs {
                 let mut g = run.start;
                 while g < run.end {
                     let word = words.next().copied().unwrap_or(!0);
                     if word != 0 {
-                        self.stamp_word(g >> PAGE_SHIFT, word, stamp);
+                        self.granule_parts(g >> PAGE_SHIFT, word, &mut batch);
+                        if batch.len() >= STAMP_BATCH {
+                            self.stamp_batch(&batch, stamp);
+                            batch.clear();
+                        }
                     }
                     g = g.saturating_add(GRANULE);
                 }
             }
-            s.in_flight = None;
+            self.stamp_batch(&batch, stamp);
+            if let Some(runs) = s.in_flight.take() {
+                s.spare = runs;
+            }
             self.published.store(stamp, Ordering::SeqCst);
             self.stalled.store(false, Ordering::SeqCst);
         }
@@ -776,19 +828,87 @@ impl DirtyLog {
         true
     }
 
-    /// Stamps the pages of the granule from guest page `first` whose bits `word` sets, a run of
-    /// set bits at a time.
-    fn stamp_word(&self, first: u64, word: u64, stamp: DirtyStamp) {
-        let mut bits = word;
-        while bits != 0 {
-            let i = bits.trailing_zeros();
-            let run = (!(bits >> i)).trailing_zeros();
-            let end = i.saturating_add(run);
-            let p = first.saturating_add(u64::from(i));
-            let q = first.saturating_add(u64::from(end));
-            self.stamp(&((p << PAGE_SHIFT)..(q << PAGE_SHIFT)), stamp);
-            bits = if end >= 64 { 0 } else { bits & (!0u64 << end) };
+    /// Appends to `out` the parts of the granule from guest page `first` that the table holds,
+    /// with pages `word` sets: each part's chunk, the index of its first page in the chunk, and
+    /// its bits of `word` (bit `i` for the page at that index + `i`).
+    fn granule_parts<'a>(&'a self, first: u64, word: u64, out: &mut Vec<(&'a Chunk, usize, u64)>) {
+        let span = first..first.saturating_add(GRANULE_PAGES.to_u64());
+        self.walk(span, |p, end, slot| {
+            let Some(c) = slot.and_then(OnceLock::get) else {
+                return;
+            };
+            let n = end.saturating_sub(p);
+            let low = if n >= 64 {
+                !0
+            } else {
+                (1u64 << n).wrapping_sub(1)
+            };
+            let shift = u32::try_from(p.saturating_sub(first)).unwrap_or(u32::MAX);
+            let bits = word.checked_shr(shift).unwrap_or(0) & low;
+            if bits != 0 {
+                out.push((&**c, (p.saturating_sub(c.first_page)).to_usize(), bits));
+            }
+        });
+    }
+
+    /// Stamps with `stamp`, by no named writer, the pages of the granule parts `batch`
+    /// ([`DirtyLog::granule_parts`]) as [`DirtyLog::stamp_in`] stamps a run: every raise, then one
+    /// fence, then the look for each part's side table. Every stamp is read before the first
+    /// raise: a raise is a locked read-modify-write, which waits for each access before it, so
+    /// the batch's cache misses overlap in the reads where they would come one at a time in the
+    /// raises.
+    fn stamp_batch(&self, batch: &[(&Chunk, usize, u64)], stamp: DirtyStamp) {
+        let mut read = 0u64;
+        for &(c, lo, bits) in batch {
+            // One stamp of each group of 8 with a page to raise: a cache line's worth.
+            let mut b = bits;
+            while b != 0 {
+                let k = lo.saturating_add(b.trailing_zeros().to_usize());
+                if let Some(st) = c.stamps.get(k) {
+                    read |= st.load(Ordering::Relaxed);
+                }
+                let past = (k | 7).saturating_sub(lo).saturating_add(1);
+                b = if past >= 64 { 0 } else { b & (!0u64 << past) };
+            }
         }
+        std::hint::black_box(read);
+        for &(c, lo, bits) in batch {
+            each_bit(bits, |i| {
+                if let Some(st) = c.stamps.get(lo.saturating_add(i)) {
+                    st.fetch_max(stamp, Ordering::SeqCst);
+                }
+            });
+        }
+        fence(Ordering::SeqCst);
+        for &(c, lo, bits) in batch {
+            let Some(named) = c.named() else { continue };
+            let _n = self.named_lock.lock();
+            each_bit(bits, |i| {
+                let i = lo.saturating_add(i);
+                if let (Some(w), Some(o)) = (named.writer.get(i), named.others.get(i))
+                    && w.load(Ordering::SeqCst) != 0
+                {
+                    o.fetch_max(stamp, Ordering::SeqCst);
+                }
+            });
+        }
+    }
+}
+
+/// Sets or clears bit `bit` of `bitmap`.
+fn set_bit(bitmap: &mut [u64], bit: usize, on: bool) {
+    if let Some(w) = bitmap.get_mut(bit >> 6) {
+        let mask = 1u64 << (bit & 63);
+        *w = if on { *w | mask } else { *w & !mask };
+    }
+}
+
+/// Calls `f` with the index of each bit `bits` sets, the lowest first.
+fn each_bit(bits: u64, mut f: impl FnMut(usize)) {
+    let mut b = bits;
+    while b != 0 {
+        f(b.trailing_zeros().to_usize());
+        b &= b.wrapping_sub(1);
     }
 }
 

@@ -189,3 +189,24 @@ fn a_sink_finds_its_display_s_stats() {
     drop(s);
     assert!(of_display(&display).is_none());
 }
+
+/// A window's made frames count as window frames too, and give the line a made rate, only in a
+/// period that made any
+#[test]
+fn made_frames_are_window_frames_with_their_own_rate() {
+    let (clock, s) = stats(1, true, 0);
+    for ms in [100, 200, 300, 400] {
+        clock.at(ms);
+        s.window_present();
+        clock.at(ms + 50);
+        s.window_made();
+    }
+    clock.at(1000);
+    let line = s.report();
+    assert!(line.contains("window 8.0/s"), "{line}");
+    assert!(line.ends_with("; made 4.0/s"), "{line}");
+    clock.at(1100);
+    s.window_present();
+    clock.at(2000);
+    assert!(!s.report().contains("made"));
+}

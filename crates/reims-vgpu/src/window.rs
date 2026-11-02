@@ -291,6 +291,12 @@ pub(crate) trait WindowFrame<P: Platform> {
 
     /// The frame is encoded in `command_buffer`, which is committed next.
     fn encoded(&mut self, command_buffer: &P::CommandBuffer);
+
+    /// Whether the window shows the frame, which the display's statistics then count: not a
+    /// frame smooth motion keeps to make others from.
+    fn shown(&self) -> bool {
+        true
+    }
 }
 
 #[cfg_attr(
@@ -404,7 +410,7 @@ impl<P: Platform> SinkDisplay<P> {
         }
         frame.encoded(&command_buffer);
         no_catch(command_buffer.commit(OnFault::Die));
-        if let Some(stats) = &self.stats {
+        if let Some(stats) = self.stats.as_ref().filter(|_| frame.shown()) {
             stats.window_present();
         }
         true

@@ -127,6 +127,29 @@ use crate::gpu::device::VulkanDevice;
 use crate::gpu::metal_space::Hold;
 use crate::gpu::resource::VulkanTexture;
 
+#[cfg(target_os = "linux")]
+mod nis_pass;
+#[cfg(target_os = "linux")]
+mod raw;
+#[cfg(target_os = "linux")]
+mod smooth_pass;
+
+#[cfg(target_os = "linux")]
+pub use smooth_pass::{ComposeCursor, Composed, PairFlow};
+
+/// How the post stage scales a composed frame into the swapchain's image
+/// ([`Swapchain::present_smooth`]).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostScale {
+    /// Unfiltered, a whole multiple (integer scaling).
+    Nearest,
+    /// Filtered linearly.
+    Linear,
+    /// By NIS's scaler, filtered linearly where it cannot run.
+    Nis,
+}
+
 /// How long a draw waits for the compositor to give an image, in nanoseconds: about two frames
 /// at 60 Hz.
 pub const WAIT_NS: u64 = 33_000_000;
@@ -472,6 +495,8 @@ pub struct Swapchain {
     fence: vk::Fence,
     /// The swapchain, once made.
     chain: Option<Chain>,
+    /// The post stage's objects, made at the first frame drawn through it ([`Post`]).
+    post: Option<Post>,
     /// Swapchains retired, kept until nothing uses them (the module doc).
     retired: Vec<Chain>,
     /// The presents made, and the newest known complete.
@@ -690,6 +715,7 @@ impl Swapchain {
             mode,
             fence,
             chain: None,
+            post: None,
             retired: Vec::new(),
             presents: Presents::default(),
             fences,
@@ -906,6 +932,14 @@ impl Swapchain {
     /// compositor reports out of date or suboptimal is made again at the next draw. Waits for
     /// the scheduling alone.
     pub fn present(&mut self, frame: Frame, command_buffer: VulkanCommandBuffer) {
+        if self.scheduled(frame, &command_buffer) {
+            self.present_scheduled(frame, Some(command_buffer));
+        }
+    }
+
+    /// Notes `command_buffer` as `frame`'s and waits until the runtime has scheduled it: false,
+    /// the swapchain to be made again, where it was not.
+    fn scheduled(&mut self, frame: Frame, command_buffer: &VulkanCommandBuffer) -> bool {
         self.held = None;
         // The image's frame is waited for before its swapchain goes, presented or not.
         if let Some(image) = self.chain.as_mut().and_then(|c| {
@@ -923,8 +957,14 @@ impl Swapchain {
                 "a window frame was not scheduled ({e:?}): the swapchain is made again"
             );
             self.stale = true;
-            return;
+            return false;
         }
+        true
+    }
+
+    /// Presents `frame`, its semaphore's signal submitted, on the presenting queue's `VkQueue`
+    /// ([`Swapchain::present`]).
+    fn present_scheduled(&mut self, frame: Frame, command_buffer: Option<VulkanCommandBuffer>) {
         let Some(chain) = self.chain.as_mut() else {
             return;
         };
@@ -958,7 +998,7 @@ impl Swapchain {
                 .with_vk_queue(|q, _| api.queue_present(q, &info))
         };
         drop(wsi);
-        image.last = Some(command_buffer);
+        image.last = command_buffer;
         // Numbered whatever the compositor answers: a present it rejects still waits on its
         // semaphore (the module doc).
         image.presented = self.presents.make();
@@ -979,6 +1019,359 @@ impl Swapchain {
     fn image(&self, frame: Frame) -> Option<&Image> {
         let chain = self.chain.as_ref()?;
         chain.images.get(usize::try_from(frame.index).ok()?)
+    }
+
+    /// A texture of the swapchain's device, `size` pixels, `BGRA8Unorm` as the images are, that
+    /// the display's pass can draw a frame into and the post stage blit from
+    /// ([`Swapchain::present_scaled`]): private, and outside Metal's space, so no ID or address
+    /// the guest reads moves for it. `None` where the runtime makes none.
+    pub fn staging_texture(&self, size: (u64, u64)) -> Option<VulkanTexture> {
+        let mut descriptor =
+            rt::TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, size.0, size.1, false);
+        descriptor.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        descriptor.resource_options = rt::ResourceOptions::private();
+        descriptor.placement = rt::IdPlacement::Outside;
+        let raw = crate::answer::plain(|| self.device.raw.new_texture(&descriptor)).ok()?;
+        Some(self.device.texture_of(raw, None, 0, Arc::new(Hold::NONE)))
+    }
+
+    /// Readies the post stage for `frame` ([`Post`]): its objects made at the first frame,
+    /// `frame`'s slot free, its last blit complete, and the slot's texture of `size` pixels, made
+    /// again where its size changed ([`Swapchain::staging_texture`]), which the display's pass
+    /// then draws the frame into. Each slot has a texture of its own, so the runtime never writes
+    /// one a blit still reads. `None` where any of it cannot be had.
+    pub fn prepare_post(&mut self, frame: Frame, size: (u64, u64)) -> Option<VulkanTexture> {
+        if self.post.is_none() {
+            // SAFETY: only the queue's family is read, under the runtime's lock of it.
+            let family = unsafe { self.present.with_vk_queue(|_, family| family) };
+            self.post = Post::new(&self.vk, family);
+        }
+        let current = {
+            let slot = self.post.as_mut()?.slot(&self.vk, frame.index)?;
+            slot.texture
+                .as_ref()
+                .filter(|(made, _)| *made == size)
+                .map(|(_, texture)| texture.clone_ref())
+        };
+        if let Some(texture) = current {
+            return Some(texture);
+        }
+        let texture = self.staging_texture(size)?;
+        let post = self.post.as_mut()?;
+        #[cfg(target_os = "linux")]
+        if let (Some(nis), Ok(index)) = (post.nis.as_mut(), usize::try_from(frame.index)) {
+            nis.forget_input(&self.vk, index);
+        }
+        let slot = post.slot(&self.vk, frame.index)?;
+        slot.texture = Some((size, texture.clone_ref()));
+        Some(texture)
+    }
+
+    /// Encodes in `command_buffer` the signal of `frame`'s staged semaphore, after what it encoded,
+    /// in place of the image's ([`Swapchain::encode_ready`]): the post stage waits for it
+    /// ([`Swapchain::present_scaled`]). False where the runtime refuses it, or without
+    /// [`Swapchain::prepare_post`].
+    pub fn encode_staged(&self, frame: Frame, command_buffer: &VulkanCommandBuffer) -> bool {
+        let slot = usize::try_from(frame.index)
+            .ok()
+            .and_then(|i| self.post.as_ref()?.slots.get(i));
+        let Some(slot) = slot else {
+            return false;
+        };
+        // SAFETY: a binary semaphore of the command buffer's device, alive until the swapchain's
+        // end; the post stage's submission consumes the signal.
+        unsafe { command_buffer.raw.encode_signal_vk_semaphore(slot.staged) }.is_ok()
+    }
+
+    /// Presents `frame`, whose command buffer `command_buffer` drew the frame into the texture
+    /// [`Swapchain::prepare_post`] gave (resting in `GENERAL`) and was committed with its
+    /// [`Swapchain::encode_staged`]: once the runtime has scheduled it, the post stage clears the
+    /// image to black, blits the texture into it at `target` (x, y, width, height), unfiltered
+    /// (`NEAREST`), and signals the image's semaphore, on the presenting queue's `VkQueue`; the
+    /// image is then presented as by [`Swapchain::present`]. Where the post stage cannot submit,
+    /// the swapchain is made again.
+    pub fn present_scaled(
+        &mut self,
+        frame: Frame,
+        command_buffer: VulkanCommandBuffer,
+        target: (u64, u64, u64, u64),
+    ) {
+        self.present_post(frame, command_buffer, target, false);
+    }
+
+    /// [`Swapchain::present_scaled`], with NVIDIA Image Scaling's scaler between the texture and
+    /// the image (`nis_pass.rs`): the scaler draws the texture into an image of its own at
+    /// `target`'s size, which the post stage blits into the image unscaled. Where the scaler
+    /// cannot run (its objects refused, or a scale outside its 1 to 2 times), the post stage
+    /// blits the texture filtered (`LINEAR`) instead.
+    #[cfg(target_os = "linux")]
+    pub fn present_nis(
+        &mut self,
+        frame: Frame,
+        command_buffer: VulkanCommandBuffer,
+        target: (u64, u64, u64, u64),
+    ) {
+        self.present_post(frame, command_buffer, target, true);
+    }
+
+    /// [`Swapchain::present_scaled`]'s and [`Swapchain::present_nis`]'s body, `nis` picking the
+    /// scaler.
+    fn present_post(
+        &mut self,
+        frame: Frame,
+        command_buffer: VulkanCommandBuffer,
+        target: (u64, u64, u64, u64),
+        nis: bool,
+    ) {
+        if !self.scheduled(frame, &command_buffer) {
+            return;
+        }
+        let Some(image) = self.image(frame).map(|i| (i.raw, i.ready)) else {
+            return;
+        };
+        let source = usize::try_from(frame.index)
+            .ok()
+            .and_then(|i| self.post.as_ref()?.slots.get(i)?.texture.as_ref())
+            .map(|(size, texture)| (*size, texture.clone_ref()));
+        // SAFETY: the runtime keeps owning the texture's image; its slot holds the texture for
+        // as long as the slot lives, past its submission's completion.
+        let from = source
+            .as_ref()
+            .and_then(|(_, t)| unsafe { t.raw.vk_image() });
+        let (Some((from_size, _)), Some(from)) = (source, from) else {
+            self.stale = true;
+            return;
+        };
+        let blit = PostBlit {
+            from,
+            from_layout: vk::ImageLayout::GENERAL,
+            from_size,
+            filter: vk::Filter::NEAREST,
+            to: image.0,
+            target,
+            ready: image.1,
+        };
+        #[cfg(target_os = "linux")]
+        let submitted = if nis {
+            let device = &self.device;
+            let memory = || {
+                // SAFETY: the handles are the runtime's, alive while the device the swapchain
+                // holds lives; the query reads only.
+                let raw = unsafe { device.raw.raw() };
+                // SAFETY: the instance and its physical device, both live.
+                unsafe {
+                    raw.instance
+                        .get_physical_device_memory_properties(raw.physical_device)
+                }
+            };
+            self.post.as_mut().is_some_and(|post| {
+                post.submit_nis(&self.vk, memory, &self.present, frame.index, blit)
+            })
+        } else {
+            self.post
+                .as_mut()
+                .is_some_and(|post| post.submit(&self.vk, &self.present, frame.index, blit))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let submitted = {
+            let _ = nis;
+            self.post
+                .as_mut()
+                .is_some_and(|post| post.submit(&self.vk, &self.present, frame.index, blit))
+        };
+        if !submitted {
+            self.stale = true;
+            return;
+        }
+        self.present_scheduled(frame, Some(command_buffer));
+    }
+
+    /// The texture smooth motion's next real frame of `size` pixels is drawn into
+    /// (`smooth_pass.rs`), without the guest's cursor, by a command buffer that encodes
+    /// [`Swapchain::encode_smooth`] after it and is committed, then handed to
+    /// [`Swapchain::measure_smooth`]. The stage is made at the first call, and again where the
+    /// size changes. `None` where the device has no optical-flow queue (the runtime's
+    /// `DeviceOptions::optical_flow`), where it refused the stage at this size, or where the work
+    /// that last used the texture does not complete.
+    #[cfg(target_os = "linux")]
+    pub fn smooth_texture(&mut self, size: (u64, u64)) -> Option<VulkanTexture> {
+        let size = (u32::try_from(size.0).ok()?, u32::try_from(size.1).ok()?);
+        if self.post.is_none() {
+            // SAFETY: only the queue's family is read, under the runtime's lock of it.
+            let family = unsafe { self.present.with_vk_queue(|_, family| family) };
+            self.post = Post::new(&self.vk, family);
+        }
+        let Some(post) = self.post.as_mut() else {
+            smooth_off("the post stage was not made");
+            return None;
+        };
+        if post.smooth.as_ref().is_some_and(|s| s.size() != size)
+            && let Some(mut old) = post.smooth.take()
+        {
+            old.destroy(&self.vk);
+        }
+        if post.smooth.is_none() && post.smooth_refused != Some(size) {
+            let made = self.make_smooth(size);
+            let post = self.post.as_mut()?;
+            post.smooth_refused = made.is_none().then_some(size);
+            post.smooth = made;
+        }
+        let vk = &self.vk;
+        let Some(smooth) = self.post.as_mut()?.smooth.as_mut() else {
+            smooth_off("its stage was refused at the frame's size");
+            return None;
+        };
+        let texture = smooth.next_texture(vk);
+        if texture.is_none() {
+            smooth_off("the work that last used a kept frame's texture did not complete");
+        }
+        texture
+    }
+
+    /// Smooth motion's stage for frames of `size` ([`Swapchain::smooth_texture`]).
+    #[cfg(target_os = "linux")]
+    fn make_smooth(&self, size: (u32, u32)) -> Option<smooth_pass::SmoothPass> {
+        // SAFETY: only the family is read.
+        let Some(flow_family) =
+            (unsafe { self.device.raw.with_optical_flow_queue(|_, family| family) })
+        else {
+            smooth_off("the device has no optical-flow queue");
+            return None;
+        };
+        // SAFETY: as above, under the runtime's lock of the queue.
+        let present_family = unsafe { self.present.with_vk_queue(|_, family| family) };
+        let pixels = (u64::from(size.0), u64::from(size.1));
+        let Some(textures) = (0..smooth_pass::HISTORY)
+            .map(|_| self.staging_texture(pixels))
+            .collect::<Option<Vec<_>>>()
+        else {
+            smooth_off("a kept frame's texture was not made");
+            return None;
+        };
+        // SAFETY: the handles are the runtime's, alive while the device the swapchain holds lives.
+        let handles = unsafe { self.device.raw.raw() };
+        // SAFETY: the instance and its physical device, both live.
+        let memory = unsafe {
+            handles
+                .instance
+                .get_physical_device_memory_properties(handles.physical_device)
+        };
+        let made = smooth_pass::Made {
+            vk: &self.vk,
+            handles: &handles,
+            memory,
+            present_family,
+            flow_family,
+            textures,
+        };
+        let pass = smooth_pass::SmoothPass::new(size, made);
+        if pass.is_none() {
+            smooth_off("its pass was not made");
+        }
+        pass
+    }
+
+    /// Encodes in `command_buffer` the signal of the semaphore of smooth motion's next real
+    /// frame, after what it encoded ([`Swapchain::smooth_texture`]). False where the runtime
+    /// refuses it, or without the stage.
+    #[cfg(target_os = "linux")]
+    pub fn encode_smooth(&self, command_buffer: &VulkanCommandBuffer) -> bool {
+        let semaphore = self
+            .post
+            .as_ref()
+            .and_then(|post| post.smooth.as_ref()?.next_semaphore());
+        let Some(semaphore) = semaphore else {
+            return false;
+        };
+        // SAFETY: a binary semaphore of the command buffer's device, which the stage keeps until
+        // its luma submission that consumes the signal, or the command buffer, completes.
+        unsafe { command_buffer.raw.encode_signal_vk_semaphore(semaphore) }.is_ok()
+    }
+
+    /// Measures smooth motion's next real frame, which `command_buffer` drew and was committed
+    /// with [`Swapchain::encode_smooth`], once the runtime has scheduled it: its luma, and the
+    /// flow between it and the real frame before. False where it was not scheduled or a step was
+    /// refused: the stage then goes, once the command buffer completes, and is made again at the
+    /// next real frame.
+    #[cfg(target_os = "linux")]
+    pub fn measure_smooth(&mut self, command_buffer: &VulkanCommandBuffer) -> bool {
+        let scheduled = command_buffer.raw.wait_until_scheduled().is_ok();
+        let measured = scheduled
+            && self
+                .post
+                .as_mut()
+                .and_then(|post| post.smooth.as_mut())
+                .is_some_and(|smooth| smooth.measure(&self.vk, &self.present, &self.device.raw));
+        if !measured {
+            log::warn!(target: "reims_vgpu_vulkan::swapchain", "smooth motion: a real frame was not measured; the stage is made again");
+            // Its semaphore's signal completes before the semaphore goes.
+            let _ = command_buffer.raw.wait_until_completed();
+            if let Some(mut smooth) = self.post.as_mut().and_then(|post| post.smooth.take()) {
+                smooth.destroy(&self.vk);
+            }
+        }
+        measured
+    }
+
+    /// The flow between the last two real frames, the first time it is complete: what the window
+    /// reads for its gate. `None` before, and after.
+    #[cfg(target_os = "linux")]
+    pub fn smooth_flow(&mut self) -> Option<PairFlow<'_>> {
+        let vk = &self.vk;
+        self.post.as_mut()?.smooth.as_mut()?.flow(vk)
+    }
+
+    /// Whether smooth motion can compose a frame: its stage made, and two real frames measured.
+    #[cfg(target_os = "linux")]
+    pub fn can_compose(&self) -> bool {
+        (self.post.as_ref())
+            .and_then(|post| post.smooth.as_ref())
+            .is_some_and(smooth_pass::SmoothPass::can_compose)
+    }
+
+    /// Presents `frame` as smooth motion composes it: `composed`, made from the last two real
+    /// frames, with `cursor` over it, scaled into `target` (x, y, width, height) of the image as
+    /// `scale` says, between black bars, on the presenting queue's `VkQueue`; the image is then
+    /// presented as by [`Swapchain::present`]. Only after [`Swapchain::can_compose`]. Where the
+    /// post stage cannot submit, the swapchain is made again.
+    #[cfg(target_os = "linux")]
+    pub fn present_smooth(
+        &mut self,
+        frame: Frame,
+        composed: Composed,
+        cursor: Option<ComposeCursor<'_>>,
+        target: (u64, u64, u64, u64),
+        scale: PostScale,
+    ) {
+        self.held = None;
+        let Some(image) = self.image(frame).map(|i| (i.raw, i.ready)) else {
+            return;
+        };
+        let device = &self.device;
+        let memory = || {
+            // SAFETY: the handles are the runtime's, alive while the device the swapchain holds
+            // lives; the query reads only.
+            let raw = unsafe { device.raw.raw() };
+            // SAFETY: the instance and its physical device, both live.
+            unsafe {
+                raw.instance
+                    .get_physical_device_memory_properties(raw.physical_device)
+            }
+        };
+        let smooth = SmoothSubmit {
+            composed,
+            cursor,
+            target,
+            scale,
+        };
+        let submitted = self.post.as_mut().is_some_and(|post| {
+            post.submit_smooth(&self.vk, memory, &self.present, frame.index, image, smooth)
+        });
+        if !submitted {
+            self.stale = true;
+            return;
+        }
+        self.present_scheduled(frame, None);
     }
 
     /// Makes the swapchain again at `size` pixels, after the old one's frames (the module doc).
@@ -1377,6 +1770,9 @@ impl Drop for Swapchain {
         for chain in std::mem::take(&mut self.retired) {
             self.destroy(chain);
         }
+        if let Some(post) = self.post.take() {
+            post.destroy(&self.vk);
+        }
         let _wsi = WSI.lock();
         // SAFETY: every present is complete, so nothing waits on a fence any more, nor uses the
         // surface.
@@ -1390,6 +1786,568 @@ impl Drop for Swapchain {
     }
 }
 
+/// The post stage: what draws a frame into its swapchain image where the display's pass cannot,
+/// after the pass drew it into a texture of the window's own (`reims-vgpu`'s window sink, its
+/// integer and NIS scaling). One command pool on the presenting queue's family, and per image
+/// index a command buffer, the fence of its last submission, and the binary semaphore the frame's
+/// command buffer signals in place of the image's ([`Swapchain::encode_staged`]). Each submission
+/// waits for that semaphore, runs NIS's scaler where it scales ([`Post::submit_nis`]), clears and
+/// blits into the image, moves it to `PRESENT_SRC_KHR` and signals the image's semaphore, which
+/// its present waits for: the image's layout between batches stays the one the runtime expects. A
+/// slot is used again only once its fence signals, so its texture, which the frame is drawn into,
+/// and its scaler's objects are never written while a submission reads them.
+struct Post {
+    /// The command pool, its buffers reset one at a time.
+    pool: vk::CommandPool,
+    /// The slots, by image index, made as images come.
+    slots: Vec<PostSlot>,
+    /// NIS's scaler, made at the first frame it scales ([`Post::submit_nis`]).
+    #[cfg(target_os = "linux")]
+    nis: Option<nis_pass::NisPass>,
+    /// Whether the device refused the scaler's objects, which are then not asked for again.
+    #[cfg(target_os = "linux")]
+    nis_refused: bool,
+    /// Smooth motion's stage, made at the first real frame it keeps, for frames of its size
+    /// ([`Swapchain::smooth_texture`]).
+    #[cfg(target_os = "linux")]
+    smooth: Option<smooth_pass::SmoothPass>,
+    /// The frame size the device refused the stage at, which is then not asked for again.
+    #[cfg(target_os = "linux")]
+    smooth_refused: Option<(u32, u32)>,
+}
+
+/// Logs once a process each reason smooth motion makes nothing (a diagnostic): the paths that
+/// stand it down otherwise say nothing.
+#[cfg(target_os = "linux")]
+pub fn smooth_off(why: &'static str) {
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock();
+    if !said.contains(&why) {
+        said.push(why);
+        log::info!(target: "reims_vgpu_vulkan::swapchain", "smooth motion: nothing made: {why}");
+    }
+}
+
+/// One compose of smooth motion's ([`Swapchain::present_smooth`]).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct SmoothSubmit<'a> {
+    composed: Composed,
+    cursor: Option<ComposeCursor<'a>>,
+    target: (u64, u64, u64, u64),
+    scale: PostScale,
+}
+
+/// What a post-stage submission waits for and signals beside the image's semaphore.
+#[derive(Clone, Copy, Default)]
+struct PostSync {
+    /// The slot's staged semaphore, which the frame's command buffer signals.
+    staged: bool,
+    /// A timeline semaphore and the value it waits for.
+    wait: Option<(vk::Semaphore, u64)>,
+    /// A timeline semaphore and the value it signals.
+    signal: Option<(vk::Semaphore, u64)>,
+}
+
+/// One image index's post stage objects ([`Post`]).
+struct PostSlot {
+    /// The command buffer.
+    command_buffer: vk::CommandBuffer,
+    /// Signalled when its last submission completes; unsignalled while one is pending.
+    fence: vk::Fence,
+    /// Whether a submission was made with it, whose fence is still to be waited for.
+    pending: bool,
+    /// The semaphore the frame's command buffer signals.
+    staged: vk::Semaphore,
+    /// The texture the frame is drawn into, and its size in pixels.
+    texture: Option<((u64, u64), VulkanTexture)>,
+}
+
+/// One blit of the post stage.
+struct PostBlit {
+    /// The image blitted from.
+    from: vk::Image,
+    /// Its layout at the blit: `GENERAL` for the frame's texture, `TRANSFER_SRC_OPTIMAL` for a
+    /// scaler's output.
+    from_layout: vk::ImageLayout,
+    /// Its size in pixels.
+    from_size: (u64, u64),
+    /// The blit's filter: `NEAREST` for integer scaling and a scaler's output, `LINEAR` where
+    /// the scaler cannot run.
+    filter: vk::Filter,
+    /// The swapchain's image.
+    to: vk::Image,
+    /// Where in it: x, y, width, height.
+    target: (u64, u64, u64, u64),
+    /// The image's semaphore, which its present waits for.
+    ready: vk::Semaphore,
+}
+
+/// A pixel count or offset as Vulkan's signed coordinate, clamped.
+fn coordinate(v: u64) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+/// The region a [`PostBlit`] copies: all of the texture into `target`.
+fn blit_region(blit: &PostBlit) -> vk::ImageBlit {
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let (x, y, w, h) = blit.target;
+    vk::ImageBlit::default()
+        .src_subresource(layers)
+        .src_offsets([
+            vk::Offset3D::default(),
+            vk::Offset3D {
+                x: coordinate(blit.from_size.0),
+                y: coordinate(blit.from_size.1),
+                z: 1,
+            },
+        ])
+        .dst_subresource(layers)
+        .dst_offsets([
+            vk::Offset3D {
+                x: coordinate(x),
+                y: coordinate(y),
+                z: 0,
+            },
+            vk::Offset3D {
+                x: coordinate(x.saturating_add(w)),
+                y: coordinate(y.saturating_add(h)),
+                z: 1,
+            },
+        ])
+}
+
+impl Post {
+    /// The pool on `family`, with no slot yet; `None` where the device refuses it.
+    fn new(vk: &ash::Device, family: u32) -> Option<Post> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(family);
+        // SAFETY: a valid create info on the runtime's live device.
+        match unsafe { vk.create_command_pool(&info, None) } {
+            Ok(pool) => Some(Post {
+                pool,
+                slots: Vec::new(),
+                #[cfg(target_os = "linux")]
+                nis: None,
+                #[cfg(target_os = "linux")]
+                nis_refused: false,
+                #[cfg(target_os = "linux")]
+                smooth: None,
+                #[cfg(target_os = "linux")]
+                smooth_refused: None,
+            }),
+            Err(e) => {
+                log::warn!(target: "reims_vgpu_vulkan::swapchain", "post stage: vkCreateCommandPool: {e}");
+                None
+            }
+        }
+    }
+
+    /// Slot `index`, made where it is not yet, its last submission complete (waited for up to
+    /// [`WAIT_NS`]); `None` where it cannot be made, or its last submission does not complete.
+    fn slot(&mut self, vk: &ash::Device, index: u32) -> Option<&mut PostSlot> {
+        let index = usize::try_from(index).ok()?;
+        while self.slots.len() <= index {
+            let slot = PostSlot::new(vk, self.pool)?;
+            self.slots.push(slot);
+        }
+        let slot = self.slots.get_mut(index)?;
+        if slot.pending {
+            // SAFETY: the fence is the slot's, of this device.
+            unsafe { vk.wait_for_fences(&[slot.fence], true, WAIT_NS) }.ok()?;
+            // SAFETY: as above; nothing is pending on it now.
+            unsafe { vk.reset_fences(&[slot.fence]) }.ok()?;
+            slot.pending = false;
+        }
+        Some(slot)
+    }
+
+    /// Records and submits `blit` with slot `index` on `queue`'s `VkQueue`, holding `source`:
+    /// false where any step is refused.
+    fn submit(
+        &mut self,
+        vk: &ash::Device,
+        queue: &rt::CommandQueue,
+        index: u32,
+        blit: PostBlit,
+    ) -> bool {
+        let sync = PostSync {
+            staged: true,
+            ..PostSync::default()
+        };
+        self.submit_after(vk, queue, index, blit, sync, |_| {})
+    }
+
+    /// [`Post::submit`], with `before` recorded first in the slot's command buffer (a scaler's
+    /// pass, whose output `blit` reads), after the wait for the frame.
+    fn submit_after(
+        &mut self,
+        vk: &ash::Device,
+        queue: &rt::CommandQueue,
+        index: u32,
+        blit: PostBlit,
+        sync: PostSync,
+        before: impl FnOnce(vk::CommandBuffer),
+    ) -> bool {
+        let Some(slot) = self.slot(vk, index) else {
+            return false;
+        };
+        let cb = slot.command_buffer;
+        let whole = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let to_transfer = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(blit.to)
+            .subresource_range(whole);
+        let cleared = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(blit.to)
+            .subresource_range(whole);
+        let to_present = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(blit.to)
+            .subresource_range(whole);
+        let black = vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        };
+        let region = blit_region(&blit);
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        // SAFETY: the slot's command buffer, its last submission complete (`slot`), recorded and
+        // submitted here alone; both images live until the submission completes (the image with
+        // its swapchain, which waits for its presents; the texture held by the slot); the texture
+        // rests in GENERAL, which a blit may read, and the frame's command buffer, which wrote it,
+        // signals the staged semaphore this submission waits for at the transfer stage, after
+        // `scheduled` saw that signal submitted. The queue is lent under the runtime's lock.
+        let submitted = unsafe {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            vk.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .and_then(|()| vk.begin_command_buffer(cb, &begin))
+                .and_then(|()| {
+                    before(cb);
+                    vk.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        transfer,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_transfer],
+                    );
+                    vk.cmd_clear_color_image(
+                        cb,
+                        blit.to,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &black,
+                        &[whole],
+                    );
+                    vk.cmd_pipeline_barrier(
+                        cb,
+                        transfer,
+                        transfer,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[cleared],
+                    );
+                    vk.cmd_blit_image(
+                        cb,
+                        blit.from,
+                        blit.from_layout,
+                        blit.to,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                        blit.filter,
+                    );
+                    vk.cmd_pipeline_barrier(
+                        cb,
+                        transfer,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_present],
+                    );
+                    vk.end_command_buffer(cb)
+                })
+                .and_then(|()| {
+                    let stage = transfer | vk::PipelineStageFlags::COMPUTE_SHADER;
+                    let staged = sync.staged.then_some((slot.staged, 0));
+                    let (waits, wait_values): (Vec<_>, Vec<_>) =
+                        staged.into_iter().chain(sync.wait).unzip();
+                    let stages = vec![stage; waits.len()];
+                    let (signals, signal_values): (Vec<_>, Vec<_>) =
+                        std::iter::once((blit.ready, 0)).chain(sync.signal).unzip();
+                    let buffers = [cb];
+                    let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+                        .wait_semaphore_values(&wait_values)
+                        .signal_semaphore_values(&signal_values);
+                    let mut info = vk::SubmitInfo::default()
+                        .wait_semaphores(&waits)
+                        .wait_dst_stage_mask(&stages)
+                        .command_buffers(&buffers)
+                        .signal_semaphores(&signals);
+                    if sync.wait.is_some() || sync.signal.is_some() {
+                        info = info.push_next(&mut values);
+                    }
+                    queue.with_vk_queue(|q, _| vk.queue_submit(q, &[info], slot.fence))
+                })
+        };
+        match submitted {
+            Ok(()) => {
+                slot.pending = true;
+                true
+            }
+            Err(e) => {
+                log::warn!(target: "reims_vgpu_vulkan::swapchain", "post stage: {e}");
+                false
+            }
+        }
+    }
+
+    /// [`Post::submit`] through NIS's scaler: its objects made at the first call (of the device
+    /// `memory` gives the memory types of), slot `index`'s readied for `blit`'s texture and
+    /// target, the scaler recorded before the blit, which then copies its output unscaled. Where
+    /// the scaler cannot run, `blit` goes as it is, filtered (`LINEAR`).
+    #[cfg(target_os = "linux")]
+    fn submit_nis(
+        &mut self,
+        vk: &ash::Device,
+        memory: impl FnOnce() -> vk::PhysicalDeviceMemoryProperties,
+        queue: &rt::CommandQueue,
+        index: u32,
+        mut blit: PostBlit,
+    ) -> bool {
+        // Readying the slot's objects needs its last submission complete, as recording does.
+        if self.slot(vk, index).is_none() {
+            return false;
+        }
+        let Some(mut nis) = self.take_nis(vk, memory) else {
+            blit.filter = vk::Filter::LINEAR;
+            return self.submit(vk, queue, index, blit);
+        };
+        let slot = usize::try_from(index).unwrap_or(usize::MAX);
+        let size = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let (input, output) = (
+            (size(blit.from_size.0), size(blit.from_size.1)),
+            (size(blit.target.2), size(blit.target.3)),
+        );
+        let scaled = nis
+            .prepare(
+                vk,
+                slot,
+                (blit.from, vk::Format::B8G8R8A8_UNORM),
+                input,
+                output,
+            )
+            .then(|| nis.output(slot))
+            .flatten();
+        let submitted = match scaled {
+            Some(out) => {
+                blit.from = out;
+                blit.from_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                blit.from_size = (u64::from(output.0), u64::from(output.1));
+                let sync = PostSync {
+                    staged: true,
+                    ..PostSync::default()
+                };
+                self.submit_after(vk, queue, index, blit, sync, |cb| nis.record(vk, cb, slot))
+            }
+            None => {
+                blit.filter = vk::Filter::LINEAR;
+                self.submit(vk, queue, index, blit)
+            }
+        };
+        nis.submitted(submitted);
+        self.nis = Some(nis);
+        submitted
+    }
+
+    /// NIS's scaler, made where it is not yet and the device did not refuse it, taken out for a
+    /// submission (put back by the caller).
+    #[cfg(target_os = "linux")]
+    fn take_nis(
+        &mut self,
+        vk: &ash::Device,
+        memory: impl FnOnce() -> vk::PhysicalDeviceMemoryProperties,
+    ) -> Option<nis_pass::NisPass> {
+        if self.nis.is_none() && !self.nis_refused {
+            self.nis = nis_pass::NisPass::new(vk, memory());
+            self.nis_refused = self.nis.is_none();
+            if self.nis_refused {
+                log::warn!(target: "reims_vgpu_vulkan::swapchain", "NIS: the device refused the scaler's objects; scaling filtered instead");
+            }
+        }
+        self.nis.take()
+    }
+
+    /// Submits smooth motion's compose `smooth` with slot `index` on `queue`'s `VkQueue`, into
+    /// the image `to` whose semaphore `ready` the submission signals: the compose into the
+    /// slot's own output, NIS's scaler after it where asked and it can run, then the post
+    /// stage's clear and blit. It waits for the flow the compose reads, and signals the stage's
+    /// `composed`. False where any step is refused.
+    #[cfg(target_os = "linux")]
+    fn submit_smooth(
+        &mut self,
+        vk: &ash::Device,
+        memory: impl FnOnce() -> vk::PhysicalDeviceMemoryProperties,
+        queue: &rt::CommandQueue,
+        index: u32,
+        (to, ready): (vk::Image, vk::Semaphore),
+        smooth: SmoothSubmit<'_>,
+    ) -> bool {
+        // Readying the slot's objects needs its last submission complete, as recording does.
+        if self.slot(vk, index).is_none() {
+            return false;
+        }
+        let slot = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(mut stage) = self.smooth.take() else {
+            return false;
+        };
+        let Some((output, waited)) = stage.prepare(vk, slot, smooth.composed, smooth.cursor) else {
+            self.smooth = Some(stage);
+            return false;
+        };
+        let size = stage.size();
+        let mut nis = match smooth.scale {
+            PostScale::Nis => self.take_nis(vk, memory),
+            PostScale::Nearest | PostScale::Linear => None,
+        };
+        let pixels = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let fit = (pixels(smooth.target.2), pixels(smooth.target.3));
+        let scaled = nis.as_mut().and_then(|nis| {
+            nis.prepare(vk, slot, (output, vk::Format::R8G8B8A8_UNORM), size, fit)
+                .then(|| nis.output(slot))
+                .flatten()
+        });
+        let mut blit = PostBlit {
+            from: output,
+            from_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            from_size: (u64::from(size.0), u64::from(size.1)),
+            filter: match smooth.scale {
+                PostScale::Nearest => vk::Filter::NEAREST,
+                PostScale::Linear | PostScale::Nis => vk::Filter::LINEAR,
+            },
+            to,
+            target: smooth.target,
+            ready,
+        };
+        if let Some(out) = scaled {
+            blit.from = out;
+            blit.from_size = (u64::from(fit.0), u64::from(fit.1));
+            blit.filter = vk::Filter::NEAREST;
+        }
+        let sync = PostSync {
+            staged: false,
+            wait: Some((stage.measured(), waited)),
+            signal: Some(stage.next_composed()),
+        };
+        let cursor_at = smooth.cursor.map(|c| c.at);
+        let for_nis = scaled.is_some();
+        let submitted = self.submit_after(vk, queue, index, blit, sync, |cb| {
+            stage.record(vk, cb, slot, smooth.composed, cursor_at, for_nis);
+            if let (true, Some(nis)) = (for_nis, nis.as_mut()) {
+                nis.record(vk, cb, slot);
+            }
+        });
+        if submitted {
+            stage.composed_submitted();
+        }
+        if let Some(mut nis) = nis {
+            nis.submitted(submitted && for_nis);
+            self.nis = Some(nis);
+        }
+        self.smooth = Some(stage);
+        submitted
+    }
+
+    /// Ends the post stage: every pending submission waited for (bounded), then its objects go.
+    fn destroy(self, vk: &ash::Device) {
+        for slot in &self.slots {
+            if slot.pending {
+                // SAFETY: the slot's fence, of this device.
+                let _ = unsafe { vk.wait_for_fences(&[slot.fence], true, WAIT_NS) };
+            }
+            // SAFETY: nothing pending uses them any more (waited above, or the device's idle wait
+            // before the swapchain's end).
+            unsafe {
+                vk.destroy_fence(slot.fence, None);
+                vk.destroy_semaphore(slot.staged, None);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(nis) = self.nis {
+            nis.destroy(vk);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mut smooth) = self.smooth {
+            smooth.destroy(vk);
+        }
+        // SAFETY: the pool's command buffers are done; destroying it frees them.
+        unsafe { vk.destroy_command_pool(self.pool, None) };
+    }
+}
+
+impl PostSlot {
+    /// A slot's objects, from `pool`; `None` where the device refuses one (what was made goes).
+    fn new(vk: &ash::Device, pool: vk::CommandPool) -> Option<PostSlot> {
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: valid create infos on the runtime's live device; on a refusal what was made is
+        // destroyed before anything used it.
+        unsafe {
+            let command_buffer = vk
+                .allocate_command_buffers(&allocate)
+                .ok()?
+                .into_iter()
+                .next()?;
+            let fence = match vk.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(_) => {
+                    vk.free_command_buffers(pool, &[command_buffer]);
+                    return None;
+                }
+            };
+            let staged = match vk.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                Ok(s) => s,
+                Err(_) => {
+                    vk.destroy_fence(fence, None);
+                    vk.free_command_buffers(pool, &[command_buffer]);
+                    return None;
+                }
+            };
+            Some(PostSlot {
+                command_buffer,
+                fence,
+                pending: false,
+                staged,
+                texture: None,
+            })
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

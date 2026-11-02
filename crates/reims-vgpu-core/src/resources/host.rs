@@ -15,8 +15,10 @@ use crate::host::HostPtr;
 use crate::memory::cursor::{Cursor, WritableCursor};
 use crate::memory::mapping::Mapping;
 use crate::platform::Platform;
+use crate::platform::device::{CopyLevel, RangeHold, Staging, StagingRefused};
 use crate::raise::RaiseResult;
 use crate::resources::manager::ResourceManager;
+use crate::resources::page_in::PagedRuns;
 use crate::resources::resource::Resource;
 use crate::rt::Hold;
 
@@ -72,6 +74,61 @@ pub trait ResourceHost<P: Platform>: Send + Sync {
         page: u32,
         length: u64,
     ) -> RaiseResult<P::Buffer>;
+
+    /// How far page-ins may copy on the CPU ([`crate::resources::page_in`]): the task's
+    /// device's level. A host without a device of its own answers [`CopyLevel::Off`].
+    fn page_in_host_copy(&self) -> CopyLevel {
+        CopyLevel::Off
+    }
+
+    /// The guest pages from `page`, `length` bytes, as
+    /// [`new_buffer_for_virtual_page`](Self::new_buffer_for_virtual_page) walks them, raising
+    /// as its walk raises; `None` where a run has no host address in the memory map, or there is
+    /// no memory map, where its mapping would be refused or made otherwise.
+    fn page_in_runs(
+        &self,
+        hold: Hold<'_>,
+        page: u32,
+        length: u64,
+    ) -> RaiseResult<Option<PagedRuns>> {
+        let _ = (hold, page, length);
+        Ok(None)
+    }
+
+    /// Copies the guest bytes of `runs`, in order, into `into`, of their length.
+    fn copy_page_in_runs(&self, runs: &PagedRuns, into: &mut [u8]) {
+        let _ = (runs, into);
+    }
+
+    /// A staging region of `length` bytes from the task's device
+    /// ([`crate::platform::device::GpuDevice::page_in_staging`]).
+    fn page_in_staging(&self, length: u64) -> Result<Staging<P>, StagingRefused> {
+        let _ = length;
+        Err(StagingRefused::Unavailable)
+    }
+
+    /// A hold of the range a no-copy buffer of `length` bytes takes, from the task's device
+    /// ([`crate::platform::device::GpuDevice::hold_buffer_range`]).
+    fn hold_buffer_range(&self, length: u64) -> Option<RangeHold> {
+        let _ = length;
+        None
+    }
+
+    /// [`new_buffer_for_virtual_page`](Self::new_buffer_for_virtual_page) over the pages a host
+    /// page-in kept, `runs`, in `range`: the transfer buffer the page-in would have made, made
+    /// now. A host without its own walks the pages again, and lets the range go.
+    fn new_buffer_for_page_in_runs(
+        &self,
+        hold: Hold<'_>,
+        page: u32,
+        length: u64,
+        runs: &PagedRuns,
+        range: RangeHold,
+    ) -> RaiseResult<P::Buffer> {
+        let _ = runs;
+        drop(range);
+        self.new_buffer_for_virtual_page(hold, page, length)
+    }
 
     /// Prepares an IOSurface backing. `encoder` is `None` when Metal gave no encoder, which
     /// nothing checks: the backing's validity writes still happen.

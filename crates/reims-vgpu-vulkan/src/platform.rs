@@ -291,7 +291,10 @@ pub(crate) fn device_options() -> &'static rt::DeviceOptions {
     static OPTIONS: LazyLock<rt::DeviceOptions> = LazyLock::new(|| {
         let mut options = rt::DeviceOptions::default();
         crate::os::add_window_extensions(&mut options);
-        options.gpu_times_from_host = true;
+        // REIMS_VGPU_GPU_TIMESTAMPS=1 takes command buffers' GPU times from GPU timestamps, for
+        // measuring where a command buffer waits (a local measurement switch).
+        options.gpu_times_from_host =
+            std::env::var_os("REIMS_VGPU_GPU_TIMESTAMPS").is_none_or(|v| v != "1");
         options.policy = exact_policy(std::env::var("REIMS_VGPU_EXACT").ok().as_deref());
         if crate::answer::strict_process() {
             options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
@@ -314,9 +317,28 @@ pub(crate) fn device_options() -> &'static rt::DeviceOptions {
                 rt::ShaderCacheOptions::in_directory(PathBuf::from(home).join(SHADER_CACHE));
         }
         options.shader_cache.capacity = SHADER_CACHE_CAPACITY;
+        #[cfg(target_os = "linux")]
+        {
+            options.optical_flow = smooth_asked(std::env::var(SMOOTH_VAR).ok().as_deref());
+        }
         options
     });
     &OPTIONS
+}
+
+/// The window's smooth motion's variable (`reims-vgpu-window`'s `env::SMOOTH_VAR`).
+#[cfg(target_os = "linux")]
+const SMOOTH_VAR: &str = "REIMS_VGPU_WINDOW_SMOOTH";
+
+/// Whether `value` of [`SMOOTH_VAR`] asks for the window's smooth motion: `interpolate` or
+/// `extrapolate`, in any case and spaces aside, as `reims-vgpu-window`'s `smooth::mode_from`
+/// reads it. The device then makes an optical-flow queue for it, where it has one (the
+/// runtime's `DeviceOptions::optical_flow`); elsewhere it is made as without it.
+#[cfg(target_os = "linux")]
+fn smooth_asked(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("interpolate") || v.eq_ignore_ascii_case("extrapolate")
+    })
 }
 
 /// The fields of the runtime's device policy (`metal2vulkan::device::DevicePolicy`) whose exact
@@ -880,5 +902,18 @@ pub(crate) mod tests {
             4096
         };
         assert_eq!(p.vm().page_size(), page);
+    }
+
+    /// The device makes an optical-flow queue only where the window's smooth motion is asked for,
+    /// read as the window reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_optical_flow_queue_follows_smooth_motion() {
+        for asked in ["interpolate", " Extrapolate ", "INTERPOLATE"] {
+            assert!(smooth_asked(Some(asked)), "{asked:?}");
+        }
+        for not in [None, Some(""), Some("on"), Some("1")] {
+            assert!(!smooth_asked(not), "{not:?}");
+        }
     }
 }

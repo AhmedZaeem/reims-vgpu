@@ -295,6 +295,14 @@ impl<P: Platform> HostDeviceCore<P> {
             );
             return IoReturn::Busy;
         }
+        // With lock hints, what the platform kept of the GPU's writes reaches the memory before
+        // the surface goes: a lock of it, as the host's own CPU access makes.
+        if self.lock_hints()
+            && let Some(surface) = st.slots.get(index).and_then(|s| s.surface.as_ref())
+        {
+            let _ = surface.lock(0);
+            let _ = surface.unlock(0);
+        }
         let id = u64::from(mapping_id);
         let page_index = num::div0(id, st.descriptors_per_page);
         // As in `map`: reached only by the second form's ids from 4096 on, on a 4 KiB page.
@@ -363,9 +371,21 @@ impl<P: Platform> HostDeviceCore<P> {
         IoReturn::Success
     }
 
-    /// Releases every surface. The guest descriptors' mapped bits stay set.
+    /// [`REG_SYNC`](super::regs::REG_SYNC), once lock hints are on: the platform writes what it
+    /// kept of the GPU's writes into every lock-hinted surface's memory. `which` is reserved, 0
+    /// naming every surface; v1 synchronizes every surface whatever it holds.
+    pub(super) fn synchronize(&self, _st: &mut QueueState<P>, which: u64) {
+        log::debug!("synchronize lock-hinted surfaces ({which:#x})");
+        self.platform.surfaces().synchronize_lock_hinted();
+    }
+
+    /// Releases every surface. The guest descriptors' mapped bits stay set. With lock hints, what
+    /// the platform kept of the GPU's writes reaches the surfaces' memory first.
     pub(super) fn teardown_surfaces(&self, st: &mut QueueState<P>) {
         log::debug!("releasing every surface");
+        if self.lock_hints() {
+            self.platform.surfaces().synchronize_lock_hinted();
+        }
         let page = self.page_size();
         let mut count: u32 = 0;
         let mut host_only = st.host_only_bytes;
@@ -720,6 +740,30 @@ mod tests {
             assert_eq!(r.word0_v2(2) & 2, 0);
             assert!(r.surface(2).is_none());
             assert!(r.dev.state.lock().slots[2].pages.is_empty());
+        }
+
+        /// With lock hints on, an unmap locks and unlocks the surface before it releases it, so
+        /// what the platform kept of the GPU's writes reaches its memory first.
+        #[test]
+        fn lock_hints_lock_before_release() {
+            let r = rig();
+            r.p.world()
+                .lock_hints_offered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            r.dev.mmio_write(crate::iosurface::regs::REG_LOCK_HINTS, 1);
+            r.mapped_v2(2, 1);
+            let mark = r.p.call_log().mark();
+            assert_eq!(r.unmap(2), IoReturn::Success);
+            assert_eq!(
+                r.p.call_log().sels_since(mark),
+                vec![
+                    "CFGetRetainCount",
+                    "IOSurfaceLock",
+                    "IOSurfaceUnlock",
+                    "CFRelease"
+                ]
+            );
+            assert!(r.surface(2).is_none());
         }
 
         /// A host-only surface gives its pages back; the first form clears its own word.

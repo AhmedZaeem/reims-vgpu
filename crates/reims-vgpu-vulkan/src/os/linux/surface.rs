@@ -152,6 +152,9 @@ struct Memory {
     /// The view of the guest's pages it made, its first byte and length: its allocation's whole
     /// pages, then the zeros its buffers at its offset read past them ([`view`]).
     view: Option<(u64, u64)>,
+    /// Its allocation's host addresses, covered by lock hints while it lives: a surface over the
+    /// guest's pages made once the guest turned them on ([`super::lock_hints`]).
+    lock_hinted: Option<super::lock_hints::Registration>,
 }
 
 impl Drop for Memory {
@@ -318,7 +321,10 @@ impl Surface for LinuxSurface {
         self.data().protection_options
     }
 
+    /// With lock hints, what the runtime kept of the GPU's writes to the surface reaches its memory
+    /// first, as IOSurface's lock synchronizes the CPU's view with the GPU's.
     fn lock(&self, _options: u32) -> KernReturn {
+        write_back_lock_hinted(self);
         KernReturn::SUCCESS
     }
 
@@ -586,7 +592,29 @@ impl LinuxSurfaces {
     }
 }
 
+/// Where lock hints cover `surface` ([`super::lock_hints`]), has every device write back what it
+/// kept of the GPU's writes over the surface's allocation, returning once they are there: a host
+/// lock or lend of the surface, whose CPU then reads or writes its memory.
+pub(crate) fn write_back_lock_hinted(surface: &LinuxSurface) {
+    if let Some(hinted) = &surface.data().memory.lock_hinted {
+        crate::gpu::device::write_back_deferred(Some(hinted.range()));
+    }
+}
+
 impl IoSurfaces<VulkanPlatform> for LinuxSurfaces {
+    /// Offered unless `REIMS_VGPU_LOCK_HINTS=0` ([`super::lock_hints`]).
+    fn offers_lock_hints(&self) -> bool {
+        super::lock_hints::offered()
+    }
+
+    fn enable_lock_hints(&self) {
+        super::lock_hints::enable();
+    }
+
+    fn synchronize_lock_hinted(&self) {
+        crate::gpu::device::write_back_deferred(None);
+    }
+
     fn create(&self, spec: &SurfaceSpec) -> Option<LinuxSurface> {
         if !matches!(
             spec.client_direction,
@@ -657,6 +685,11 @@ impl IoSurfaces<VulkanPlatform> for LinuxSurfaces {
             memory: Arc::new(Memory {
                 own,
                 view: view_made,
+                lock_hinted: (spec.client_address_ranges.is_some() && base != 0)
+                    .then(|| {
+                        super::lock_hints::register(base..base.saturating_add(spec.alloc_size))
+                    })
+                    .flatten(),
             }),
             made: Mutex::new(made),
             attached: Attached::default(),
@@ -703,6 +736,7 @@ impl IoSurfaces<VulkanPlatform> for LinuxSurfaces {
             base: own.first(),
             memory: Arc::new(Memory {
                 own: Some(own),
+                lock_hinted: None,
                 view: None,
             }),
             made: Mutex::new(MadeOver::default()),

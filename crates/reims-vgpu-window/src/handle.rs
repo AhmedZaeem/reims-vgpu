@@ -337,7 +337,7 @@ impl Window {
 
     /// The guest presented a frame: the window draws it.
     pub fn new_frame(&self) {
-        self.surface.request_draw();
+        self.surface.request_frame();
     }
 
     /// The display offers the guest `width` by `height` first: the window opens sized for it

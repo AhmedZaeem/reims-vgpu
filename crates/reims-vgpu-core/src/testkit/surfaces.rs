@@ -91,6 +91,29 @@ impl IoSurfaces<FakePlatform> for FakeSurfaces {
         format!("{spec:?}")
     }
 
+    fn offers_lock_hints(&self) -> bool {
+        (self.world.lock_hints_offered).load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn enable_lock_hints(&self) {
+        (self.world.log).push(
+            crate::platform::ObjId(0),
+            "IOSurface",
+            "enableLockHints",
+            vec![],
+        );
+    }
+
+    fn synchronize_lock_hinted(&self) {
+        let log = &self.world.log;
+        log.push(
+            crate::platform::ObjId(0),
+            "IOSurface",
+            "synchronizeLockHinted",
+            vec![],
+        );
+    }
+
     fn create_backing(&self, spec: &BackingSurfaceSpec) -> Option<FakeSurface> {
         self.world.log.push(
             crate::platform::ObjId(0),

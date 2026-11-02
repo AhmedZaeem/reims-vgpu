@@ -40,6 +40,73 @@ pub type NoCopyDeallocator = Box<dyn FnOnce() + Send>;
 pub type FunctionResolver<'a, P> =
     &'a mut dyn FnMut(Hold<'_>, u64) -> RaiseResult<Option<<P as Platform>::Function>>;
 
+/// A hold of the range of Metal's GPU address space a no-copy buffer takes, made without the
+/// buffer ([`GpuDevice::hold_buffer_range`]): later placements number after it as after the
+/// buffer, and its drop frees the range as the buffer's release does. The platform's own value,
+/// boxed.
+pub struct RangeHold(Box<dyn std::any::Any + Send + Sync>);
+
+impl RangeHold {
+    /// The platform's hold.
+    pub fn new(hold: impl std::any::Any + Send + Sync) -> RangeHold {
+        RangeHold(Box::new(hold))
+    }
+
+    /// The platform's hold, where it is a `T`.
+    pub fn take<T: std::any::Any>(self) -> Result<T, RangeHold> {
+        match self.0.downcast::<T>() {
+            Ok(hold) => Ok(*hold),
+            Err(other) => Err(RangeHold(other)),
+        }
+    }
+}
+
+impl std::fmt::Debug for RangeHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RangeHold")
+    }
+}
+
+/// A region of a buffer of the platform's own, outside Metal's space, that the CPU writes and a
+/// blit reads ([`GpuDevice::page_in_staging`]): `length` bytes from `offset` in `buffer`, at
+/// `host` on the CPU, the region given back as `release` drops.
+pub struct Staging<P: Platform> {
+    /// The buffer.
+    pub buffer: P::Buffer,
+    /// The region's first byte in it.
+    pub offset: u64,
+    /// The region's first byte on the CPU.
+    pub host: crate::host::HostPtr,
+    /// Its length.
+    pub length: u64,
+    /// Gives the region back as it drops: after the last command buffer that reads it completed.
+    pub release: Box<dyn Send>,
+}
+
+/// How far page-ins are copied on the CPU (`REIMS_VGPU_PAGEIN_HOST_COPY`,
+/// `crate::resources::page_in`): not at all; where the exec's paging buffer waits for nothing
+/// and no page-out of its task is in flight (`1`); or wherever no page-out of any task is in
+/// flight (`2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum CopyLevel {
+    /// Never: every page-in binds its transfer buffer.
+    #[default]
+    Off,
+    /// Where the paging buffer waits for nothing and the task has no page-out in flight.
+    WaitMet,
+    /// Wherever no task has a page-out in flight, whatever the paging buffer waits for.
+    NoPageOuts,
+}
+
+/// Why [`GpuDevice::page_in_staging`] gave no region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagingRefused {
+    /// The platform offers none, or more than its regions hold.
+    Unavailable,
+    /// None is free now.
+    Full,
+}
+
 /// `id<MTLDevice>` (`id<MTLDeviceSPI>`).
 pub trait GpuDevice<P: Platform>: Handle {
     /// sel: allowLibrariesFromOtherPlatforms SPI
@@ -80,6 +147,53 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// sel: newCommandQueue
     /// Never nil-checked. No path reaches it under a handler: a raise inside it dies at the send.
     fn new_command_queue(&self) -> Option<P::CommandQueue>;
+    /// sel: newCommandQueueWithMaxCommandBufferCount:
+    /// A queue of at most `count` uncompleted command buffers. Never nil-checked, as
+    /// [`new_command_queue`](Self::new_command_queue). A platform without its own makes Metal's
+    /// default queue, of 64.
+    fn new_command_queue_with_max_command_buffer_count(
+        &self,
+        count: usize,
+    ) -> Option<P::CommandQueue> {
+        let _ = count;
+        self.new_command_queue()
+    }
+    /// How far page-ins may copy the guest's bytes on the CPU into a staging region and blit
+    /// from there ([`page_in_staging`](Self::page_in_staging)), in place of a no-copy buffer
+    /// over the guest's pages ([`CopyLevel`]). Not a Metal call: a platform without its own
+    /// answers [`CopyLevel::Off`].
+    fn page_in_host_copy(&self) -> CopyLevel {
+        CopyLevel::Off
+    }
+    /// A hold of the range of Metal's space a no-copy buffer of `length` bytes takes, its first
+    /// byte starting a page ([`RangeHold`]), made now. `None` where the platform keeps no model of
+    /// Metal's space (Metal numbers its own buffers) or the space refuses the range, where such a
+    /// buffer made now would be nil. Not a Metal call.
+    fn hold_buffer_range(&self, length: u64) -> Option<RangeHold> {
+        let _ = length;
+        None
+    }
+    /// [`new_buffer_over_host_memory`](Self::new_buffer_over_host_memory), the buffer made in the
+    /// range `range` holds where it fits there ([`hold_buffer_range`](Self::hold_buffer_range)),
+    /// else where the space places it now. A platform without its own makes it as the plain call
+    /// does.
+    fn new_buffer_over_host_memory_in(
+        &self,
+        on: OnFault,
+        bytes: HostRange<'_>,
+        options: u64,
+        deallocator: Option<NoCopyDeallocator>,
+        range: RangeHold,
+    ) -> RaiseResult<Option<P::Buffer>> {
+        drop(range);
+        self.new_buffer_over_host_memory(on, bytes, options, deallocator)
+    }
+    /// A staging region of `length` bytes for a page-in's copy on the CPU ([`Staging`]). Not a
+    /// Metal call: a platform without its own has none.
+    fn page_in_staging(&self, length: u64) -> Result<Staging<P>, StagingRefused> {
+        let _ = length;
+        Err(StagingRefused::Unavailable)
+    }
     /// sel: newComputePipelineDescriptorWithSerializedData:deserializationContext: SPI
     /// `data` becomes a `dispatch_data_t` with core's destructor; `context` runs synchronously
     /// during the call. aborts: a malformed or truncated blob, inside Metal's deserializer.

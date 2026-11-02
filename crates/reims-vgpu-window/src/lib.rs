@@ -53,6 +53,7 @@ pub mod policy;
 mod present;
 pub mod screens;
 pub mod scroll;
+pub mod smooth;
 
 // The SDL3 window: Linux's (`native/linux.rs`), and macOS's with the `macos-sdl` feature, behind
 // `REIMS_VGPU_WINDOW_IMPL`.

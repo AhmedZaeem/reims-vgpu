@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use reims_vgpu_core::memory::dirty::{DirtyLog, DirtyStamp, GRANULE, PAGE_SIZE};
+use reims_vgpu_core::memory::dirty::{DirtyLog, DirtyStamp, GRANULE, PAGE_SIZE, Segment};
 use reims_vgpu_core::sync::Mutex;
 
 use super::*;
@@ -322,4 +322,286 @@ fn a_harvester_drops_without_a_harvest() {
     let _: &Arc<DirtyLog> = h.log();
     drop(h);
     assert_eq!(host.starts.load(Ordering::SeqCst), 0);
+}
+
+/// A timed harvest counts the slots it read and the bitmap bytes KVM moved (statistics): a slot
+/// with no watched page is not read.
+#[test]
+fn a_timed_harvest_counts_its_steps() {
+    let kvm = FakeKvm::with(&[(0, &[128, 703])]);
+    let host = FakeHost {
+        slots: vec![slot(0, 0, 1 << 30, 0), slot(1, 1 << 31, G, 1 << 30)],
+        ..FakeHost::default()
+    };
+    let log = FakeLog::new(vec![2 * G..4 * G, 10 * G..11 * G]);
+    let mut s = Scratch {
+        timed: true,
+        ..Scratch::default()
+    };
+    assert_eq!(harvest(&log, &host, &kvm, false, &mut s), Some(7));
+    assert_eq!(s.steps.slots, 1);
+    assert_eq!(s.steps.get_bytes, (1 << 30) / P / 8);
+    assert_eq!(s.steps.clear_bytes, (704 - 128) / 8);
+    assert_eq!(kvm.gets.load(Ordering::SeqCst), 1);
+}
+
+/// One slot of KVM's log under manual protection, every page logged at its start: a bit a page,
+/// and whether the page is protected again, so that its next write sets its bit. A write to a page
+/// not protected sets nothing. Each page keeps its version: the writes to it so far.
+struct ModelSlot {
+    bitmap: Vec<u64>,
+    protected: Vec<bool>,
+    versions: Vec<u64>,
+}
+
+impl ModelSlot {
+    fn new(pages: usize) -> ModelSlot {
+        let mut bitmap = vec![!0u64; pages.div_ceil(64)];
+        if !pages.is_multiple_of(64) {
+            bitmap[pages / 64] = (1 << (pages % 64)) - 1;
+        }
+        ModelSlot {
+            bitmap,
+            protected: vec![false; pages],
+            versions: vec![0; pages],
+        }
+    }
+
+    fn write(&mut self, p: usize) {
+        self.versions[p] += 1;
+        if self.protected[p] {
+            self.protected[p] = false;
+            self.bitmap[p / 64] |= 1 << (p % 64);
+        }
+    }
+}
+
+/// KVM's log of the model's slots (a slot's ID is its index), whose guest writes a few pages at
+/// random at each point of a harvest: before and after the read, and before and after the clear.
+struct ModelKvm {
+    m: Mutex<(Vec<ModelSlot>, u64)>,
+}
+
+impl ModelKvm {
+    fn guest_writes(&self) {
+        let (slots, rng) = &mut *self.m.lock();
+        guest_writes(slots, rng);
+    }
+}
+
+fn xorshift(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
+}
+
+fn guest_writes(slots: &mut [ModelSlot], rng: &mut u64) {
+    for _ in 0..xorshift(rng) % 6 {
+        let s = (xorshift(rng) % slots.len() as u64) as usize;
+        let p = (xorshift(rng) % slots[s].versions.len() as u64) as usize;
+        slots[s].write(p);
+    }
+}
+
+impl KvmLog for ModelKvm {
+    fn get(&self, slot: u32, bitmap: &mut [u64]) -> bool {
+        let (slots, rng) = &mut *self.m.lock();
+        guest_writes(slots, rng);
+        bitmap.copy_from_slice(&slots[slot as usize].bitmap);
+        guest_writes(slots, rng);
+        true
+    }
+
+    fn clear(&self, slot: u32, first_page: u64, num_pages: u32, bitmap: &[u64]) -> bool {
+        let (slots, rng) = &mut *self.m.lock();
+        guest_writes(slots, rng);
+        let s = &mut slots[slot as usize];
+        assert_eq!(first_page % 64, 0);
+        let end = first_page + u64::from(num_pages);
+        assert!(end <= s.versions.len() as u64);
+        assert!(num_pages.is_multiple_of(64) || end == s.versions.len() as u64);
+        assert_eq!(bitmap.len() as u64, u64::from(num_pages).div_ceil(64));
+        for i in 0..u64::from(num_pages) {
+            let p = (first_page + i) as usize;
+            if bits(bitmap, i, 1) == 1 && bits(&s.bitmap, p as u64, 1) == 1 {
+                s.bitmap[p / 64] &= !(1 << (p % 64));
+                s.protected[p] = true;
+            }
+        }
+        guest_writes(slots, rng);
+        true
+    }
+}
+
+/// The harvest clears in KVM only the watched pages it read as written, so a guest write that
+/// races any point of a harvest still shows: after each publication, every watched page the
+/// guest wrote before the stamp's request reads as written since the runtime's last copy. Two
+/// slots, the larger read first, and the smaller ending inside a granule.
+#[test]
+fn every_write_before_a_request_shows_however_it_races_the_harvest() {
+    let (big, small) = (6 * 64, 2 * 64 + 10);
+    let kvm = ModelKvm {
+        m: Mutex::new((
+            vec![ModelSlot::new(big), ModelSlot::new(small)],
+            0x2545_F491_4F6C_DD1D,
+        )),
+    };
+    let host = FakeHost {
+        slots: vec![
+            slot(0, 0, big as u64 * P, 0),
+            slot(1, 16 * G, small as u64 * P, 16 * G),
+        ],
+        ..FakeHost::default()
+    };
+    let log = DirtyLog::new(
+        &[0..big as u64 * P, 16 * G..16 * G + small as u64 * P],
+        Box::new(|| {}),
+    );
+    log.watch(&[0..4 * G, 16 * G..19 * G]);
+    let import = [
+        Segment {
+            offset: 0,
+            length: 4 * G,
+            guest: Some(0),
+        },
+        Segment {
+            offset: 4 * G,
+            length: small as u64 * P,
+            guest: Some(16 * G),
+        },
+    ];
+    // The page of an offset in the import: (slot, page).
+    let page_of = |o: u64| {
+        if o < 4 * G {
+            (0, (o / P) as usize)
+        } else {
+            (1, ((o - 4 * G) / P) as usize)
+        }
+    };
+    let mut copy = [vec![0u64; 256], vec![0u64; small]];
+    let mut since = 0;
+    let mut s = Scratch::default();
+    let mut out = Vec::new();
+    for round in 0..3000 {
+        kvm.guest_writes();
+        let wanted: Vec<Vec<u64>> = (kvm.m.lock().0.iter())
+            .map(|m| m.versions.clone())
+            .collect();
+        let stamp = log.request();
+        assert_eq!(harvest(&log, &host, &kvm, false, &mut s), Some(stamp));
+        assert!(log.published() >= stamp);
+        out.clear();
+        log.changed(&import, since, &mut out);
+        let m = kvm.m.lock();
+        for r in &out {
+            for o in (r.start..r.end).step_by(P as usize) {
+                let (sl, p) = page_of(o);
+                copy[sl][p] = m.0[sl].versions[p];
+            }
+        }
+        since = stamp;
+        for (sl, c) in copy.iter().enumerate() {
+            for (p, v) in c.iter().enumerate() {
+                assert!(
+                    *v >= wanted[sl][p],
+                    "round {round}: slot {sl} page {p}, written before the request for stamp \
+                     {stamp}, reads as unchanged"
+                );
+            }
+        }
+    }
+}
+
+/// A clear spans only the words with a page to clear, not every watched one, and one that reaches
+/// a slot's end may end inside a word.
+#[test]
+fn a_clear_spans_only_the_words_with_pages_to_clear() {
+    let kvm = FakeKvm::with(&[(0, &[5 * 64 + 3, 6 * 64 + 1]), (1, &[64 + 7])]);
+    let host = FakeHost {
+        slots: vec![slot(0, 0, 16 * G, 0), slot(1, 32 * G, 74 * P, 32 * G)],
+        ..FakeHost::default()
+    };
+    let words = run(vec![0..16 * G, 32 * G..34 * G], &host, &kvm, false);
+    assert_eq!(words[5..7], [1 << 3, 1 << 1]);
+    assert_eq!(
+        words[17], !0,
+        "the slot ends inside it: the host's writes cannot be taken"
+    );
+    assert_eq!(
+        *kvm.clears.lock(),
+        vec![
+            (0, 5 * 64, 128, vec![1 << 3, 1 << 1]),
+            (1, 64, 10, vec![1 << 7])
+        ]
+    );
+}
+
+/// The harvest thread's slice is set where the kernel has slices (6.12 on, where a thread's
+/// slice reads as its default before; earlier kernels read 0), and its policy and nice stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_harvest_thread_takes_a_short_slice() {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SchedAttr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+    }
+    let attr = || {
+        let mut a = SchedAttr::default();
+        // SAFETY: the kernel writes at most `size_of::<SchedAttr>()` bytes of `a`.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_sched_getattr,
+                0,
+                &raw mut a,
+                size_of::<SchedAttr>() as u32,
+                0,
+            )
+        };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        a
+    };
+    let (before, after) = std::thread::spawn(move || {
+        let before = attr();
+        shorten_slice();
+        (before, attr())
+    })
+    .join()
+    .unwrap();
+    assert_eq!((after.policy, after.nice), (before.policy, before.nice));
+    if before.runtime != 0 {
+        assert_eq!(after.runtime, HARVEST_SLICE.as_nanos() as u64);
+    }
+}
+
+/// A timed harvest counts the words its clears name, and those the harvest before named too.
+#[test]
+fn a_timed_harvest_counts_the_words_it_clears_again() {
+    let kvm = FakeKvm::with(&[(0, &[3, 64 + 5])]);
+    let host = FakeHost {
+        slots: vec![slot(0, 0, 4 * G, 0)],
+        ..FakeHost::default()
+    };
+    let log = FakeLog::new(vec![0..4 * G]);
+    let mut s = Scratch {
+        timed: true,
+        ..Scratch::default()
+    };
+    let mut once = |dirty: Vec<u64>| {
+        *kvm.dirty.lock() = vec![(0, dirty)];
+        harvest(&log, &host, &kvm, false, &mut s);
+        (s.steps.cleared_words, s.steps.cleared_again)
+    };
+    assert_eq!(once(vec![3, 64 + 5]), (2, 0));
+    assert_eq!(once(vec![64 + 9, 128]), (2, 1));
+    assert_eq!(once(vec![]), (0, 0));
+    assert_eq!(once(vec![128]), (1, 0), "not the harvest just before");
 }

@@ -12,6 +12,7 @@ use crate::platform::resource::Texture;
 use crate::platform::types::{MtlOrigin, MtlSize};
 use crate::raise::{Kept, keep_forever};
 use crate::raise::{OnFault, RaiseResult};
+use crate::resources::page_in::HostRoute;
 use crate::resources::resource::{Resource, ResourceState, TaskRef, features_of, platform_for};
 use crate::resources::texture::dimension::{
     TextureDimensionRecord, TexturePagingInfo, validate_texture_dimension,
@@ -57,7 +58,25 @@ pub(crate) fn page<P: Platform>(
     is_download: bool,
     planes: &[(&TextureDimensionRecord, u64)],
 ) -> RaiseResult<()> {
+    page_from(paged, encoder, is_download, planes, None)
+}
+
+/// [`page`], an upload's bytes read from `source`, a buffer and the offset of the guest's first
+/// byte there (a staging region a page-in filled on the CPU, [`crate::resources::page_in`]), at
+/// the same offsets from it as from the transfer buffer's first byte; the transfer buffer where
+/// `None`, and for a download.
+pub(crate) fn page_from<P: Platform>(
+    paged: &PagedTexture<P>,
+    encoder: Option<&P::BlitEncoder>,
+    is_download: bool,
+    planes: &[(&TextureDimensionRecord, u64)],
+    source: Option<(&P::Buffer, u64)>,
+) -> RaiseResult<()> {
     let transfer = paged.transfer_buffer.lock();
+    let (upload_buffer, upload_base) = match source {
+        Some((buffer, base)) => (Some(buffer), base),
+        None => (transfer.as_ref(), 0),
+    };
     let Some(&(first, _)) = planes.first() else {
         return Ok(());
     };
@@ -125,8 +144,8 @@ pub(crate) fn page<P: Platform>(
                             encode(
                                 OnFault::Return,
                                 BlitCmd::CopyBufferToTextureOptions {
-                                    source_buffer: transfer.as_ref(),
-                                    source_offset: offset,
+                                    source_buffer: upload_buffer,
+                                    source_offset: upload_base.wrapping_add(offset),
                                     source_bytes_per_row: bytes_per_row,
                                     source_bytes_per_image: bytes_per_image,
                                     source_size: size,
@@ -245,22 +264,52 @@ impl SinglePlane {
         paged.prepare(
             state,
             || paged.ensure_physical(hold),
-            || {
-                self.page(paged, encoder, false)?;
-                if self.generate_mipmaps {
-                    nil_send!(
-                        encoder,
-                        encode(
-                            OnFault::Return,
-                            BlitCmd::GenerateMipmaps {
-                                texture: Some(&paged.texture)
-                            }
-                        )
-                    )?;
-                }
-                Ok(())
-            },
+            || self.upload(paged, encoder, None),
         )
+    }
+
+    /// [`prepare`](Self::prepare) by an exec's page-in `route` ([`crate::resources::page_in`]):
+    /// the same blits, from a staging region where the route takes the host path.
+    pub(crate) fn prepare_routed<P: Platform>(
+        &self,
+        hold: Hold<'_>,
+        paged: &PagedTexture<P>,
+        state: &ResourceState,
+        encoder: Option<&P::BlitEncoder>,
+        route: &mut HostRoute,
+    ) -> RaiseResult<()> {
+        paged.prepare_routed(hold, state, route, |source| {
+            self.upload(paged, encoder, source)
+        })
+    }
+
+    /// A page-in's blits, from `source` or the transfer buffer ([`page_from`]), then the
+    /// mipmaps a type-3 texture of more than one level generates.
+    fn upload<P: Platform>(
+        &self,
+        paged: &PagedTexture<P>,
+        encoder: Option<&P::BlitEncoder>,
+        source: Option<(&P::Buffer, u64)>,
+    ) -> RaiseResult<()> {
+        page_from(
+            paged,
+            encoder,
+            false,
+            &[(&self.dimension, self.blit_option)],
+            source,
+        )?;
+        if self.generate_mipmaps {
+            nil_send!(
+                encoder,
+                encode(
+                    OnFault::Return,
+                    BlitCmd::GenerateMipmaps {
+                        texture: Some(&paged.texture)
+                    }
+                )
+            )?;
+        }
+        Ok(())
     }
 
     /// Host to guest.
@@ -1142,6 +1191,36 @@ mod tests {
                 assert!(tr.paged.ensure_physical(hold).is_err());
                 assert!(tr.paged.transfer_buffer.lock().is_none());
             }
+
+            /// What a page-in copied on the CPU kept becomes the transfer buffer, made once, by
+            /// the task's maker over the kept pages; a discard drops what was kept.
+            #[test]
+            fn makes_a_host_page_in_buffer_once() {
+                use crate::platform::device::RangeHold;
+                use crate::resources::page_in::{HostPaged, PagedRuns};
+                let kept = || HostPaged {
+                    runs: PagedRuns {
+                        physical: Vec::new(),
+                        host: Vec::new(),
+                        read_only: false,
+                    },
+                    range: RangeHold::new(()),
+                };
+                let e = env(false);
+                let r = made(&e);
+                let (tr, _) = parts(&r);
+                *tr.paged.host_paged.lock() = Some(kept());
+                let m = e.p.call_log().mark();
+                tr.paged.ensure_physical(Hold::NONE).unwrap();
+                tr.paged.ensure_physical(Hold::NONE).unwrap();
+                assert_eq!(e.calls(m, "new_buffer_for_virtual_page").len(), 1);
+                assert!(tr.paged.host_paged.lock().is_none());
+                assert!(tr.paged.transfer_buffer.lock().is_some());
+                *tr.paged.host_paged.lock() = Some(kept());
+                tr.paged.discard(&r.state).unwrap();
+                assert!(tr.paged.host_paged.lock().is_none());
+                assert!(tr.paged.transfer_buffer.lock().is_none());
+            }
         }
 
         mod prepare_synchronize {
@@ -1167,6 +1246,30 @@ mod tests {
                 assert!(e.sels(m).is_empty());
                 assert!(r.state.host_valid());
                 assert_eq!(lines, vec![PREPARE_INVALID]);
+            }
+
+            /// Through an exec's page-in route, a page-in makes today's calls where the route is
+            /// off, and where it is open but the host has no pages for it on the CPU (the
+            /// testkit's): nothing kept for the paging buffer.
+            #[test]
+            fn routed_prepare_takes_todays_path_where_the_host_path_cannot_run() {
+                use crate::resources::page_in::{self, CopyLevel, HostRoute};
+                let e = env(false);
+                let enc = e.blit();
+                let open = page_in::Facts {
+                    paging_buffer: true,
+                    wait_met: true,
+                    ..page_in::Facts::default()
+                };
+                for mut route in [HostRoute::off(), HostRoute::new(CopyLevel::WaitMet, open)] {
+                    let r = made(&e);
+                    let m = e.p.call_log().mark();
+                    r.prepare_in_encoder_routed(Hold::NONE, Some(&enc), &mut route)
+                        .unwrap();
+                    assert_eq!(e.sels(m), vec!["new_buffer_for_virtual_page", UP, UP]);
+                    assert!(r.state.host_valid());
+                    assert!(route.kept().is_none());
+                }
             }
 
             #[test]

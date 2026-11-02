@@ -357,6 +357,8 @@ pub fn lend_surface_bytes(
     if surface.protection_options() != 0 || base == 0 {
         return Err("a protected surface, whose memory the CPU never reaches");
     }
+    // What the runtime kept of the GPU's writes reaches the memory before the CPU's access.
+    host_os::write_back_lock_hinted(surface);
     if gpu_read_only(surface) {
         return Err("a surface the guest made read-only for its clients");
     }
@@ -446,6 +448,8 @@ pub fn lend_surface_bytes_for_reading(
     if surface.protection_options() != 0 || base == 0 {
         return Err("a protected surface, whose memory the CPU never reaches");
     }
+    // What the runtime kept of the GPU's writes reaches the memory before the CPU's access.
+    host_os::write_back_lock_hinted(surface);
     let made = recorded(surface, |made| (made.pages.clone(), made.offset));
     let offset = made.as_ref().map_or(0, |(_, offset)| *offset);
     let length = surface.alloc_size().saturating_sub(offset);

@@ -89,6 +89,17 @@ fn prologue<P: Platform>(c: &mut Command<'_, P>, kind: Kind) -> RaiseResult<(Tas
     }
     c.check_size(length)?;
     let task = c.user_task(task_id)?;
+    // exec: FIFO, stamp value, the guest's task id, command buffer count, 0 (exec) or 1 (info)
+    crate::trace::event(
+        "exec",
+        &[
+            u64::from(c.fifo.stamp_index()),
+            u64::from(c.stamp()),
+            u64::from(task_id),
+            u64::from(cmd_buffer_count),
+            u64::from(kind == Kind::Info),
+        ],
+    );
     Ok((task, resource_count, cmd_buffer_count))
 }
 

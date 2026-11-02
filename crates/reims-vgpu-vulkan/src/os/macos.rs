@@ -338,6 +338,9 @@ pub(crate) fn own_alias(_surface: &MetalSurface) -> Option<crate::gpu::backing::
     None
 }
 
+/// Lock hints are Linux's (`os/linux/lock_hints.rs`): nothing to write back here.
+pub(crate) fn write_back_lock_hinted(_surface: &MetalSurface) {}
+
 /// Whether `surface`'s base address lies in a view of the guest's pages the CPU may write through
 /// as it writes the pages (`crate::os::lend_surface_bytes`): never here. IOSurface's own mapping
 /// of several pages takes the CPU's writes under IOSurface's lock (reims-vgpu-metal's

@@ -33,6 +33,11 @@ use reims_vgpu_core::display::Display as CoreDisplay;
 use reims_vgpu_core::platform::{Handle as _, Platform};
 use reims_vgpu_vulkan::VulkanPlatform;
 use reims_vgpu_vulkan::swapchain::{self, Acquired, Frame, Swapchain};
+#[cfg(target_os = "linux")]
+use reims_vgpu_vulkan::swapchain::{ComposeCursor, Composed, PairFlow, PostScale};
+use reims_vgpu_window::env::Scaling;
+#[cfg(target_os = "linux")]
+use reims_vgpu_window::smooth::{FlowGrid, PairMotion, RawVector, Show, SmoothDraw, pair_motion};
 use reims_vgpu_window::{Drawn, DrawnCursor, FrameSink, PixelRect, Presenter, VulkanTarget};
 
 use crate::entry;
@@ -156,6 +161,265 @@ impl Presenter for SwapchainPresenter {
                 .swapchain
                 .extent()
                 .map_or(region, |extent| fit(region, drawable, extent));
+            self.draw_into_image(frame, region, cursor)
+        })
+    }
+
+    /// The frame drawn at the guest's own size into a texture of the window's, then scaled into
+    /// the image's `region` by the swapchain's post stage: for [`Scaling::Integer`], blitted
+    /// unfiltered into a whole multiple of `guest` (`Swapchain::present_scaled`), each guest
+    /// pixel an exact block; for [`Scaling::Nis`], on Linux, through NIS's scaler
+    /// (`Swapchain::present_nis`). Where the texture or the post stage cannot be had, or NIS
+    /// elsewhere, drawn as [`Presenter::draw`] draws it.
+    fn draw_scaled(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: (Scaling, (u16, u16)),
+    ) -> Drawn {
+        let (scaling, guest) = scaled;
+        if cfg!(not(target_os = "linux")) && scaling == Scaling::Nis {
+            return self.draw(drawable, region, cursor);
+        }
+        entry::run(|_| {
+            let frame = match self.swapchain.acquire(drawable) {
+                Acquired::Image(frame) => frame,
+                Acquired::Retry => return Drawn::Retry,
+                Acquired::Failed => return Drawn::Ended,
+            };
+            let region = self
+                .swapchain
+                .extent()
+                .map_or(region, |extent| fit(region, drawable, extent));
+            let size = (u64::from(guest.0), u64::from(guest.1));
+            let Some(staging) = self.swapchain.prepare_post(frame, size) else {
+                return self.draw_into_image(frame, region, cursor);
+            };
+            let mut staged = StagedFrame {
+                swapchain: &self.swapchain,
+                frame,
+                texture: &staging,
+                stats: self.display.stats(),
+                ready: None,
+            };
+            let whole = PixelRect {
+                x: 0,
+                y: 0,
+                width: size.0,
+                height: size.1,
+            };
+            if !self.display.encode(whole, cursor, &mut staged) {
+                return Drawn::Nothing;
+            }
+            let Some(command_buffer) = staged.ready else {
+                return Drawn::Nothing;
+            };
+            let target = (region.x, region.y, region.width, region.height);
+            #[cfg(target_os = "linux")]
+            if scaling == Scaling::Nis {
+                self.swapchain.present_nis(frame, command_buffer, target);
+                return Drawn::Presented;
+            }
+            self.swapchain.present_scaled(frame, command_buffer, target);
+            Drawn::Presented
+        })
+    }
+
+    /// The draw in smooth motion (`reims_vgpu_window::smooth`): a real frame kept and measured
+    /// ([`SwapchainPresenter::keep_real_frame`]), then the latest frame drawn as without smooth
+    /// motion, or a frame the swapchain's post stage composes from the last two real ones
+    /// ([`SwapchainPresenter::draw_composed`]) where it can. Answers the motion of the newest
+    /// pair the swapchain measured since the last draw.
+    #[cfg(target_os = "linux")]
+    fn draw_smooth(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: Option<(Scaling, (u16, u16))>,
+        guest: (u16, u16),
+        smooth: SmoothDraw,
+    ) -> (Drawn, Option<PairMotion>) {
+        let motion = entry::run(|_| {
+            let motion = self.swapchain.smooth_flow().map(|flow| motion_of(&flow));
+            if smooth.real {
+                self.keep_real_frame(guest);
+            }
+            motion
+        });
+        let composed = match smooth.show {
+            Show::Latest => None,
+            Show::Previous => Some(Composed::Previous),
+            Show::Between(t) => Some(Composed::Between(t)),
+            Show::Beyond(s) => Some(Composed::Beyond(s)),
+        };
+        if composed.is_some() && !self.swapchain.can_compose() {
+            swapchain::smooth_off("a frame to make came before two kept frames were measured");
+        }
+        let drawn = match (composed, self.swapchain.can_compose(), scaled) {
+            (Some(composed), true, _) => {
+                let scale = match scaled {
+                    Some((Scaling::Integer, _)) => PostScale::Nearest,
+                    Some((Scaling::Nis, _)) => PostScale::Nis,
+                    Some((Scaling::Linear, _)) | None => PostScale::Linear,
+                };
+                self.draw_composed(drawable, region, cursor, guest, (composed, scale))
+            }
+            (_, _, Some(scaled)) => self.draw_scaled(drawable, region, cursor, scaled),
+            (_, _, None) => self.draw(drawable, region, cursor),
+        };
+        (drawn, motion)
+    }
+}
+
+/// Smooth motion's draws, on Linux.
+#[cfg(target_os = "linux")]
+impl SwapchainPresenter {
+    /// Keeps the guest's latest frame, at the guest's own size `guest` and without the cursor,
+    /// in the post stage's history, and has the swapchain measure it against the one before
+    /// (`Swapchain::smooth_texture`, `Swapchain::measure_smooth`). Nothing where the device has
+    /// no optical flow, or the frame is not drawn.
+    fn keep_real_frame(&mut self, guest: (u16, u16)) {
+        let size = (u64::from(guest.0), u64::from(guest.1));
+        let Some(texture) = self.swapchain.smooth_texture(size) else {
+            return;
+        };
+        let mut kept = HistoryFrame {
+            swapchain: &self.swapchain,
+            texture: &texture,
+            ready: None,
+        };
+        let whole = PixelRect {
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        };
+        if !self.display.encode(whole, None, &mut kept) {
+            swapchain::smooth_off("the guest's frame was not drawn into a kept texture");
+            return;
+        }
+        match kept.ready {
+            Some(command_buffer) => {
+                self.swapchain.measure_smooth(&command_buffer);
+            }
+            None => swapchain::smooth_off("the kept frame's draw did not signal its semaphore"),
+        }
+    }
+
+    /// The next image, `composed` made by the post stage from the last two real frames of the
+    /// guest's mode `guest`, with `cursor` over it, scaled into its `region` as `scale` says
+    /// (unfiltered for integer scaling, NIS's scaler for NIS, else filtered), and its present.
+    fn draw_composed(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        guest: (u16, u16),
+        (composed, scale): (Composed, PostScale),
+    ) -> Drawn {
+        entry::run(|_| {
+            let frame = match self.swapchain.acquire(drawable) {
+                Acquired::Image(frame) => frame,
+                Acquired::Retry => return Drawn::Retry,
+                Acquired::Failed => return Drawn::Ended,
+            };
+            let region = self
+                .swapchain
+                .extent()
+                .map_or(region, |extent| fit(region, drawable, extent));
+            let cursor = cursor.filter(|c| c.mode == guest).map(|c| ComposeCursor {
+                id: Arc::as_ptr(&c.glyph).addr(),
+                size: (c.glyph.width, c.glyph.height),
+                rgba: &c.glyph.rgba,
+                at: (
+                    i32::from(c.at.0) - i32::from(c.glyph.hot_spot.0),
+                    i32::from(c.at.1) - i32::from(c.glyph.hot_spot.1),
+                ),
+            });
+            let target = (region.x, region.y, region.width, region.height);
+            self.swapchain
+                .present_smooth(frame, composed, cursor, target, scale);
+            if let Some(stats) = self.display.stats() {
+                stats.window_made();
+            }
+            Drawn::Presented
+        })
+    }
+}
+
+/// What the flow of a pair says, for smooth motion's gate: the swapchain's vectors, in flow
+/// pixels, as `reims_vgpu_window::smooth::pair_motion` reads them, zero in a cell whose picture
+/// did not change between the frames (`PairFlow::changes`), as the compose pass takes them.
+#[cfg(target_os = "linux")]
+fn motion_of(flow: &PairFlow<'_>) -> PairMotion {
+    let vectors = |words: &[u32]| -> Vec<RawVector> {
+        words
+            .iter()
+            .zip(flow.changes)
+            .map(|(w, &changed)| {
+                let b = w.to_le_bytes();
+                if changed == 0 {
+                    return RawVector::default();
+                }
+                RawVector {
+                    x: i16::from_le_bytes([b[0], b[1]]),
+                    y: i16::from_le_bytes([b[2], b[3]]),
+                }
+            })
+            .collect()
+    };
+    let (forward, backward) = (vectors(flow.forward), vectors(flow.backward));
+    let grid = |vectors| FlowGrid {
+        vectors,
+        columns: flow.grid.0 as usize,
+        rows: flow.grid.1 as usize,
+        cell: flow.cell / flow.scale,
+    };
+    pair_motion(&grid(&forward), &grid(&backward))
+}
+
+/// One real frame into smooth motion's history ([`SwapchainPresenter::keep_real_frame`]).
+#[cfg(target_os = "linux")]
+struct HistoryFrame<'a> {
+    /// The swapchain.
+    swapchain: &'a Swapchain,
+    /// The history's texture the frame is drawn into.
+    texture: &'a Texture,
+    /// The frame's command buffer, once the history's semaphore is signalled in it.
+    ready: Option<CommandBuffer>,
+}
+
+#[cfg(target_os = "linux")]
+impl WindowFrame<VulkanPlatform> for &mut HistoryFrame<'_> {
+    /// The history's texture.
+    fn texture(&mut self) -> Option<&Texture> {
+        Some(self.texture)
+    }
+
+    /// Signals the history's semaphore after the frame, for the measure.
+    fn encoded(&mut self, command_buffer: &CommandBuffer) {
+        if self.swapchain.encode_smooth(command_buffer) {
+            self.ready = Some(command_buffer.clone_ref());
+        }
+    }
+
+    /// Not shown: kept to make frames from.
+    fn shown(&self) -> bool {
+        false
+    }
+}
+
+impl SwapchainPresenter {
+    /// The frame drawn into `frame`'s image over `region`, and presented ([`Presenter::draw`]).
+    fn draw_into_image(
+        &mut self,
+        frame: Frame,
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+    ) -> Drawn {
+        {
             let mut image = ImageFrame {
                 swapchain: &self.swapchain,
                 frame,
@@ -170,7 +434,7 @@ impl Presenter for SwapchainPresenter {
             };
             self.swapchain.present(frame, command_buffer);
             Drawn::Presented
-        })
+        }
     }
 }
 
@@ -214,6 +478,40 @@ impl WindowFrame<VulkanPlatform> for &mut ImageFrame<'_> {
     /// Signals the image's semaphore after the frame, and has its GPU time reported.
     fn encoded(&mut self, command_buffer: &CommandBuffer) {
         if !self.swapchain.encode_ready(self.frame, command_buffer) {
+            return;
+        }
+        if let Some(stats) = self.stats {
+            let stats = Arc::clone(stats);
+            swapchain::report_gpu_time(command_buffer, move |time| stats.window_gpu_time(time));
+        }
+        self.ready = Some(command_buffer.clone_ref());
+    }
+}
+
+/// One window frame into the post stage's texture ([`SwapchainPresenter::draw_scaled`]).
+struct StagedFrame<'a> {
+    /// The swapchain.
+    swapchain: &'a Swapchain,
+    /// The image taken.
+    frame: Frame,
+    /// The texture the frame is drawn into.
+    texture: &'a Texture,
+    /// The display's statistics, where they are on.
+    stats: Option<&'a Arc<DisplayStats>>,
+    /// The frame's command buffer, once the staged semaphore is signalled in it.
+    ready: Option<CommandBuffer>,
+}
+
+impl WindowFrame<VulkanPlatform> for &mut StagedFrame<'_> {
+    /// The post stage's texture.
+    fn texture(&mut self) -> Option<&Texture> {
+        Some(self.texture)
+    }
+
+    /// Signals the staged semaphore after the frame, for the post stage, and has its GPU time
+    /// reported.
+    fn encoded(&mut self, command_buffer: &CommandBuffer) {
+        if !self.swapchain.encode_staged(self.frame, command_buffer) {
             return;
         }
         if let Some(stats) = self.stats {

@@ -11,6 +11,14 @@
 //! is the host's object: its creation, the process's last device, the surface lookup the
 //! graphics device makes, and its teardown.
 //!
+//! **Lock hints** are ours, for a platform whose GPU keeps copies of the surfaces' memory (the
+//! Vulkan platform on a discrete GPU): where the platform offers them (`IoSurfaces::offers_lock_hints`),
+//! the features register's bit 1 says so, and a guest that locks every surface before its CPU
+//! reads what the GPU wrote there (a kext of its own, at each IOSurface lock) turns them on at
+//! 0x1040 and, after each such lock's wait for the GPU, writes 0x1038, which returns once the
+//! platform wrote what it kept into the surfaces' memory. An unmap and the teardown write it
+//! first too. Where they are not offered, 0x1038 and 0x1040 name no register, as before them.
+//!
 //! # Ordering contracts
 //!
 //! - **The ring runs one command at a time, in ring order.** A command's ring read, its work and

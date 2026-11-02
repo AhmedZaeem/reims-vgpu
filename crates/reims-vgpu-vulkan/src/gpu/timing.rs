@@ -44,6 +44,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ash::vk;
 use metal2vulkan::pipeline::{RenderPipelineDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
 use reims_vgpu_core::platform::os::{Clock as _, MonoTime};
@@ -196,12 +197,18 @@ pub fn encoder_call<T>(sel: &str, pipeline: &AtomicU64, call: impl FnOnce() -> T
 /// [`LATE_COMPLETION`] or more after the commit began. A handler the runtime refuses (the command buffer was committed
 /// already, which the commit then refuses too) is no line.
 pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
+    copy_counts(cb);
     let traced = trace::on();
     if !on() && !traced {
         return commit();
     }
     let n = COMMITS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let queue = cb.command_queue().label().unwrap_or_default();
+    // An unlabelled queue is named by its identity, so a trace can tell the queues apart.
+    let queue = cb
+        .command_queue()
+        .label()
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| format!("q{:x}", cb.command_queue().diagnostic_id()));
     let start = now();
     let host_start = rt::host_time();
     let late = queue.clone();
@@ -349,6 +356,289 @@ fn work_counts(cb: &rt::CommandBuffer) {
             c.gpu_pool_leases_peak,
             DRAWS.load(Ordering::Relaxed),
         ],
+    );
+}
+
+/// Whether `REIMS_VGPU_STATS` turns the frame statistics on (`1`, `true`, `yes` or `on`, read once
+/// per process): then [`copy_counts`] also writes the runtime's copies of guest memory.
+fn copy_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("REIMS_VGPU_STATS").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    })
+}
+
+/// The runtime's counts [`copy_counts`] wrote last, and when it read them.
+struct CopySample {
+    at: MonoTime,
+    counts: [u64; COPY_COUNTS],
+}
+
+/// The counts in a [`CopySample`].
+const COPY_COUNTS: usize = 25;
+
+/// The runtime's counts of the guest memory it copies between the host's pages and the GPU, read
+/// at a commit while the frame statistics are on ([`copy_stats_on`]) and written at most once a
+/// second, each as its change a second since the line before: the bytes of the host-page copies in
+/// the dirty log gated (whole, and the changed rows it let through), how many it gated, copied
+/// whole and skipped, the shadows' texels copied in and back, the merge-back words examined, the
+/// copied buffers' bytes in and back, the linear passes made through copies and the dirty log's
+/// waits left unanswered; then the device copies made so far. A diagnostic: nothing the guest or
+/// the host sees changes, and with the statistics off it reads nothing.
+fn copy_counts(cb: &rt::CommandBuffer) {
+    static PREVIOUS: Mutex<Option<CopySample>> = Mutex::new(None);
+    if !copy_stats_on() {
+        return;
+    }
+    let Some(mut previous) = PREVIOUS.try_lock() else {
+        return;
+    };
+    let at = now();
+    if previous
+        .as_ref()
+        .is_some_and(|p| at.saturating_duration_since(p.at) < Duration::from_secs(1))
+    {
+        return;
+    }
+    let c = cb.command_queue().device().work_counts();
+    let counts = [
+        c.dirty_copy_in_bytes_whole,
+        c.dirty_copy_in_bytes_copied,
+        c.dirty_copies_in_gated,
+        c.dirty_copies_in_whole,
+        c.dirty_copies_in_skipped,
+        c.shadow_texels_copied_in,
+        c.shadow_texels_copied_back,
+        c.shadow_merge_words_examined,
+        c.copied_copy_in_bytes,
+        c.copied_merge_back_bytes,
+        c.linear_passes_through_copies,
+        c.dirty_waits_unanswered,
+        c.dirty_waits,
+        c.dirty_wait_nanos,
+        c.shared_event_waits_held,
+        c.heads_held_for_earlier_commits,
+        c.heads_held_for_event_values,
+        c.submit_stalls_on_work,
+        c.submits_behind_idle_stalls,
+        c.heads_held_for_dirty_publications,
+        c.dirty_copies_in_skipped_in_shared_homes,
+        c.shadow_homes_taken,
+        c.dirty_waits_unanswered_after_holds,
+        c.dirty_watched_bytes_released,
+        c.device_copy_textures,
+    ];
+    let Some(p) = previous.replace(CopySample { at, counts }) else {
+        return;
+    };
+    let secs = at
+        .saturating_duration_since(p.at)
+        .as_secs_f64()
+        .max(f64::EPSILON);
+    let mut rates = [0.0_f64; COPY_COUNTS];
+    for (rate, (new, old)) in rates.iter_mut().zip(counts.iter().zip(p.counts.iter())) {
+        *rate = new.saturating_sub(*old) as f64 / secs;
+    }
+    let [
+        whole,
+        changed,
+        gated,
+        copied_whole,
+        skipped,
+        texels_in,
+        texels_back,
+        words,
+        copied_in,
+        copied_back,
+        linear,
+        unanswered,
+        dirty_waits,
+        dirty_wait_nanos,
+        shared_event_waits_held,
+        held_for_earlier_commits,
+        held_for_event_values,
+        stalls_on_work,
+        behind_idle_stalls,
+        held_for_publications,
+        skipped_in_homes,
+        homes_taken,
+        unanswered_after_holds,
+        watched_released,
+        _,
+    ] = rates;
+    let mib = |bytes: f64| bytes / f64::from(1_u32 << 20);
+    let mega = |n: f64| n / 1e6;
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "copies a second: host pages in {:.0} MiB whole + {:.0} MiB changed rows (gated {gated:.0}, \
+         whole {copied_whole:.0}, skipped {skipped:.0}); shadow texels in {:.1} M, back {:.1} M; \
+         merge words {:.1} M; copied buffers in {:.0} MiB, back {:.0} MiB; linear passes through \
+         copies {linear:.0}; unanswered waits {unanswered:.0}; device copies so far {}",
+        mib(whole),
+        mib(changed),
+        mega(texels_in),
+        mega(texels_back),
+        mega(words),
+        mib(copied_in),
+        mib(copied_back),
+        counts.last().copied().unwrap_or(0),
+    );
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "waits a second: dirty waits {dirty_waits:.0} ({unanswered:.0} unanswered, \
+         {unanswered_after_holds:.0} after holds) holding {:.1} ms; \
+         shared-event waits held {shared_event_waits_held:.0}; heads held for earlier commits \
+         {held_for_earlier_commits:.0}, for event values {held_for_event_values:.0}, for dirty publications \
+         {held_for_publications:.0}; copy-ins skipped in shared homes {skipped_in_homes:.0}, \
+         homes taken {homes_taken:.0}; watched {:.0} MiB, released \
+         {:.0} MiB; submit stalls \
+         on work {stalls_on_work:.0}, behind idle stalls {behind_idle_stalls:.0}; queues sharing a \
+         VkQueue {}, idle queues moved {}",
+        dirty_wait_nanos / 1e6,
+        c.dirty_watched_bytes as f64 / f64::from(1_u32 << 20),
+        watched_released / f64::from(1_u32 << 20),
+        c.queues_sharing_a_vk_queue,
+        c.idle_queues_moved,
+    );
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "shadows made so far by cause: exact {}, render target {}, shader write {}, check pending \
+         {}, check failed {}, unchecked {}, refused rows {}, detached {}, image {}, pitch {}, \
+         placement {}, source {}, dma-buf {}; first copies in so far: surfaces {} M, large \
+         surfaces {} M, carried {} M, stood earlier {} M, unstood {} M; recopied beyond hold {} \
+         M, after changes {} M",
+        c.host_texture_shadows_exact,
+        c.host_texture_shadows_render_target,
+        c.host_texture_shadows_shader_write,
+        c.host_texture_shadows_check_pending,
+        c.host_texture_shadows_check_failed,
+        c.host_texture_shadows_unchecked,
+        c.host_texture_shadows_refused_rows,
+        c.host_texture_shadows_refused_detached,
+        c.host_texture_shadows_refused_image,
+        c.host_texture_shadows_refused_pitch,
+        c.host_texture_shadows_refused_placement,
+        c.host_texture_shadows_refused_source,
+        c.host_texture_shadows_refused_dma_buf,
+        c.shadow_texels_first_copied_in_surfaces >> 20,
+        c.shadow_texels_first_copied_in_large_surfaces >> 20,
+        c.shadow_texels_first_copy_in_carried_large_surfaces >> 20,
+        c.shadow_texels_first_copied_in_large_surfaces_stood_earlier >> 20,
+        c.shadow_texels_first_copied_in_large_surfaces_unstood >> 20,
+        c.shadow_texels_recopied_beyond_held >> 20,
+        c.shadow_texels_recopied_after_changes >> 20,
+    );
+    // What climbs here with the GPU memory in use names what holds it.
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "live objects: devices {}, buffers {}, images {}, shadows {}, texels {}, queues {}, \
+         command buffers {}, recorder logs {}, copy-in gates {}",
+        c.live_devices,
+        c.live_buffers,
+        c.live_images,
+        c.live_shadows,
+        c.live_texels,
+        c.live_queues,
+        c.live_command_buffers,
+        c.live_recorder_logs,
+        c.live_copy_in_gates,
+    );
+    memory_budget(cb.command_queue().device());
+    page_in_counts();
+}
+
+/// While page-ins are copied on the CPU ([`crate::gpu::page_in`]), with the copy lines, for the
+/// process's level: those copied so far and their bytes, today's path so far by reason
+/// (`reims_vgpu_core::resources::page_in::Fallback`), and the transfer buffers made later in a
+/// held range that were placed anew.
+fn page_in_counts() {
+    use reims_vgpu_core::resources::page_in::{CopyLevel, Fallback, counts};
+    let level = crate::gpu::page_in::level();
+    let at = match level {
+        CopyLevel::Off => return,
+        CopyLevel::WaitMet => 1,
+        CopyLevel::NoPageOuts => 2,
+    };
+    let (copied, bytes, fallbacks) = counts(level);
+    let reasons: Vec<String> = (Fallback::ALL.iter().zip(fallbacks))
+        .map(|(why, n)| format!("{} {n}", why.name()))
+        .collect();
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "page-ins so far, level {at}: copied on the CPU {copied} ({} MiB); transfer buffer: {}; \
+         placed anew in a held range {}",
+        bytes >> 20,
+        reasons.join(", "),
+        crate::gpu::page_in::moved(),
+    );
+}
+
+/// The device's memory heaps as `VK_EXT_memory_budget` gives them, with the copy lines: each
+/// heap's usage by this process and its budget, in MiB, the device-local heaps named. Nothing
+/// where the physical device lists no `VK_EXT_memory_budget`. A query of the physical device,
+/// which the extension needs only listed, not enabled: nothing the guest or the host sees changes.
+fn memory_budget(device: &rt::Device) {
+    // Whether each physical device asked about lists the extension.
+    static LISTS: Mutex<Vec<(vk::PhysicalDevice, bool)>> = Mutex::new(Vec::new());
+    // SAFETY: the instance and the physical device are the device's, used only for queries of the
+    // physical device while the device lives.
+    let raw = unsafe { device.raw() };
+    let physical = raw.physical_device;
+    let listed = {
+        let mut lists = LISTS.lock();
+        match lists.iter().find(|(p, _)| *p == physical) {
+            Some(&(_, listed)) => listed,
+            None => {
+                // SAFETY: as above.
+                let extensions =
+                    unsafe { raw.instance.enumerate_device_extension_properties(physical) };
+                let listed = extensions.is_ok_and(|all| {
+                    all.iter()
+                        .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME))
+                });
+                lists.push((physical, listed));
+                listed
+            }
+        }
+    };
+    if !listed {
+        return;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: as above; Vulkan 1.1 made the call core, and the runtime's instances are 1.2 or
+    // later.
+    unsafe {
+        raw.instance
+            .get_physical_device_memory_properties2(physical, &mut properties)
+    };
+    let heaps = properties
+        .memory_properties
+        .memory_heaps_as_slice()
+        .to_vec();
+    let usage_and_budget = budget.heap_usage.iter().zip(budget.heap_budget);
+    let lines: Vec<String> = heaps
+        .iter()
+        .zip(usage_and_budget)
+        .enumerate()
+        .map(|(i, (heap, (&usage, budget)))| {
+            let local = if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                " (device-local)"
+            } else {
+                ""
+            };
+            format!("heap {i}{local} {} of {} MiB", usage >> 20, budget >> 20)
+        })
+        .collect();
+    log::info!(
+        target: "reims_vgpu_vulkan::copies",
+        "memory budget: {}",
+        lines.join(", ")
     );
 }
 

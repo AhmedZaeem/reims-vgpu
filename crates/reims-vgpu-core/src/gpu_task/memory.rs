@@ -20,17 +20,19 @@ use std::sync::Arc;
 use super::service::GpuTask;
 use super::{DeathKind, RaiseKind, exception, raise_carrying, raise_caught, raise_on};
 use crate::device::tasks::MAX_LOCAL_TASK_LENGTH;
+use crate::guest::GuestPtr;
 use crate::guest::records::{APV_PAGE_MASK, APV_PAGE_SHIFT, APV_PAGE_SIZE};
 use crate::host::{HostPtr, PhysRange};
 use crate::memory::cursor::{Cursor, CursorRange, WritableCursor};
 use crate::memory::mapping::Mapping;
 use crate::num::{ToU64, ToUsize};
 use crate::platform::Platform;
-use crate::platform::device::GpuDevice;
+use crate::platform::device::{GpuDevice, RangeHold};
 use crate::platform::types::ResourceAddressRange;
 use crate::raise::{Kept, keep_forever};
 use crate::raise::{OnFault, RaiseResult};
 use crate::resources::host::MappedAddress;
+use crate::resources::page_in::PagedRuns;
 use crate::rt::Hold;
 use crate::{fatal, fatal_unless};
 
@@ -66,6 +68,24 @@ impl<P: Platform> GpuTask<P> {
         length: u64,
         need_writable: bool,
     ) -> RaiseResult<Option<Arc<Mapping<P>>>> {
+        let (ranges, writable) = self.virtual_runs(hold, offset, length)?;
+        if need_writable && !writable {
+            return Ok(None);
+        }
+        Ok(self
+            .map()
+            .and_then(|m| m.new_range_mapping(&ranges, length, u32::from(!writable))))
+    }
+
+    /// [`new_virtual_mapping`](Self::new_virtual_mapping)'s checks and walk: the runs of guest
+    /// physical pages from task `offset`, `length` bytes, and whether every page is writable,
+    /// raised as the mapping raises them.
+    fn virtual_runs(
+        &self,
+        hold: Hold<'_>,
+        offset: u64,
+        length: u64,
+    ) -> RaiseResult<(Vec<PhysRange>, bool)> {
         Self::check_task_range(offset, length, self.task_length())?;
         if self.task_root_ptr().is_none() {
             return raise_caught(
@@ -124,12 +144,107 @@ impl<P: Platform> GpuTask<P> {
         if range.physical_length != 0 {
             ranges.push(range);
         }
-        if need_writable && !writable {
+        Ok((ranges, writable))
+    }
+
+    /// The guest pages a host page-in copies ([`crate::resources::page_in`]): the transfer
+    /// buffer's walk of the task's pages from `page`, `length` bytes, raised as it raises, with
+    /// each run's host address in the memory map. `None` with no memory map, and where a run
+    /// starts at guest physical 0 or lies across the map's ranges, which the mapping refuses or
+    /// makes of pieces: today's path takes those.
+    pub(super) fn page_in_runs(
+        &self,
+        hold: Hold<'_>,
+        page: u32,
+        length: u64,
+    ) -> RaiseResult<Option<PagedRuns>> {
+        let offset = u64::from(page).wrapping_shl(APV_PAGE_SHIFT);
+        let (physical, writable) = self.virtual_runs(hold, offset, length)?;
+        let Some(map) = self.map() else {
             return Ok(None);
+        };
+        let mut host = Vec::with_capacity(physical.len());
+        for run in &physical {
+            if run.physical_address == 0 {
+                return Ok(None);
+            }
+            let at = map.virtual_address_for_physical(run.physical_address, run.physical_length);
+            if at.is_null() {
+                return Ok(None);
+            }
+            host.push(at);
         }
-        Ok(self
+        Ok(Some(PagedRuns {
+            physical,
+            host,
+            read_only: !writable,
+        }))
+    }
+
+    /// Copies the guest bytes of `runs`, in order, into `into` (their length), through the
+    /// memory map's host addresses, as a guest read.
+    pub(super) fn copy_page_in_runs(runs: &PagedRuns, into: &mut [u8]) {
+        let mut rest = into;
+        for (run, &at) in runs.physical.iter().zip(&runs.host) {
+            let n = run.physical_length.to_usize().min(rest.len());
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(n);
+            GuestPtr::new(at).copy_to(0, chunk, DeathKind::PageInHostReadNull);
+            rest = tail;
+        }
+    }
+
+    /// [`new_buffer_for_virtual_page`](Self::new_buffer_for_virtual_page) over the guest pages a
+    /// host page-in kept, `runs`, made in `range`: the mapping of those runs, then the buffer,
+    /// raised and kept as that call raises and keeps them.
+    pub(super) fn new_buffer_for_page_in_runs(
+        &self,
+        page: u32,
+        length: u64,
+        runs: &PagedRuns,
+        range: RangeHold,
+    ) -> RaiseResult<P::Buffer> {
+        let mapping = self
             .map()
-            .and_then(|m| m.new_range_mapping(&ranges, length, u32::from(!writable))))
+            .and_then(|m| m.new_range_mapping(&runs.physical, length, u32::from(runs.read_only)));
+        let Some(mapping) = mapping else {
+            return raise_caught(
+                RaiseKind::NoBufferMapping,
+                format_args!("no mapping of {length:#x} bytes at task page {page:#x}"),
+            );
+        };
+        let address = mapping.virtual_address();
+        // The reference the deallocator's release ends
+        let kept = Arc::clone(&mapping);
+        let Some(device) = self.device_handle() else {
+            keep_forever(kept, Kept::AddressSpace);
+            drop(mapping);
+            return raise_caught(
+                RaiseKind::NoBuffer,
+                format_args!("Metal made no buffer over task page {page:#x}"),
+            );
+        };
+        #[allow(unsafe_code)] // architecture 17.3: the no-copy buffer over host memory
+        // SAFETY: as `no_copy_buffer`'s: `address..address+length` is `mapping`'s VM range, and
+        // the deallocator owns `mapping`.
+        let bytes = unsafe { crate::platform::HostRange::new(address, length) };
+        let buffer = device.new_buffer_over_host_memory_in(
+            OnFault::Return,
+            bytes,
+            0,
+            Some(Box::new(move || drop(mapping))),
+            range,
+        )?;
+        let Some(buffer) = buffer else {
+            // Metal released the deallocator's reference; the kept one stays
+            keep_forever(kept, Kept::AddressSpace);
+            return raise_caught(
+                RaiseKind::NoBuffer,
+                format_args!("Metal made no buffer over task page {page:#x}"),
+            );
+        };
+        // The buffer's deallocator owns the mapping from here
+        drop(kept);
+        Ok(buffer)
     }
 
     /// The host address of task offset `offset`, through a mapping of the pages

@@ -20,6 +20,8 @@ use crate::platform::command::{CommandBuffer, CommandQueue, CompletedHandler};
 use crate::platform::compute::{ComputeCmd, ComputeEncoder};
 use crate::platform::event::EventRef;
 use crate::raise::{OnFault, RaiseResult};
+use crate::resources::host::ResourceHost;
+use crate::resources::page_in::{self, HostRoute};
 use crate::resources::resource::Resource;
 use crate::rt::Hold;
 
@@ -44,6 +46,10 @@ pub(super) struct CompleteSync<P: Platform> {
     pub(super) value: u64,
 }
 
+/// With the trace on, a resource's CPU paging this long or longer is written with its kind
+/// (`pagecpu`).
+const SLOW_CPU_PAGING_NS: u64 = 1_000_000;
+
 impl<P: Platform> GpuTask<P> {
     /// Pages in the resources the records name, under the prepare lock.
     ///
@@ -62,7 +68,17 @@ impl<P: Platform> GpuTask<P> {
         value: u64,
         shared_texture_backing_ids: &mut Vec<u32>,
     ) -> RaiseResult<PrepareSync> {
+        // With the trace on, where the page-in's time goes: each step's end, from its start.
+        let traced = crate::trace::on();
+        let started = crate::trace::now();
+        let mut marks = [0u64; 6];
+        let mut mark = |at: usize| {
+            if traced && let Some(m) = marks.get_mut(at) {
+                *m = crate::trace::now().saturating_sub(started);
+            }
+        };
         let _prepare = self.prepare_lock.lock();
+        mark(0);
         let core = self.core();
         let mut blit_resources: Vec<Arc<Resource<P>>> = Vec::new();
         let mut compute_resources: Vec<Arc<Resource<P>>> = Vec::new();
@@ -92,11 +108,45 @@ impl<P: Platform> GpuTask<P> {
                 sync.needs_complete = true;
             }
         }
+        mark(1);
         if !blit_resources.is_empty() || !compute_resources.is_empty() {
             let command_buffer = match &core.paging_queue {
                 Some(queue) => queue.command_buffer(OnFault::Return)?,
                 None => None,
             };
+            mark(2);
+            // The page-ins' route: copied on the CPU where the paging buffer waits for nothing
+            // and no page-out of the task may still write the guest's pages (`page_in`).
+            let mut route = HostRoute::new(
+                ResourceHost::page_in_host_copy(self),
+                page_in::Facts {
+                    paging_buffer: command_buffer.is_some(),
+                    wait_met: event.is_none(),
+                    task_pageouts: core.pageouts_in_flight.load(Ordering::SeqCst),
+                    all_pageouts: page_in::pageouts_in_flight(),
+                },
+            );
+            // With the trace on: the GPU paging's own steps, and each resource's encode.
+            let gpu_started = if traced { crate::trace::now() } else { 0 };
+            let mut gpu_marks = [0u64; 3];
+            let timed =
+                |r: &Arc<Resource<P>>, mode: u64, encode: &mut dyn FnMut() -> RaiseResult<()>| {
+                    let before = if traced { crate::trace::now() } else { 0 };
+                    let done = encode();
+                    if traced {
+                        let took = crate::trace::now().saturating_sub(before);
+                        if took >= SLOW_CPU_PAGING_NS {
+                            // pageblit: task id, ns one resource's GPU paging encode took, 0 (blit)
+                            // or 1 (compute), its kind
+                            crate::trace::event_text(
+                                "pageblit",
+                                &[u64::from(self.id()), took, mode],
+                                r.kind_name(),
+                            );
+                        }
+                    }
+                    done
+                };
             if let Some(e) = event
                 && let Some(b) = &command_buffer
             {
@@ -111,7 +161,9 @@ impl<P: Platform> GpuTask<P> {
                         None => None,
                     };
                     for r in &blit_resources {
-                        r.prepare_in_encoder(hold, blit_encoder.as_ref())?;
+                        timed(r, 0, &mut || {
+                            r.prepare_in_encoder_routed(hold, blit_encoder.as_ref(), &mut route)
+                        })?;
                     }
                     if let Some(e) = &blit_encoder {
                         e.encode(OnFault::Return, BlitCmd::EndEncoding)?;
@@ -124,7 +176,9 @@ impl<P: Platform> GpuTask<P> {
                         None => None,
                     };
                     for r in &compute_resources {
-                        r.prepare_in_compute_encoder(hold, compute_encoder.as_ref())?;
+                        timed(r, 1, &mut || {
+                            r.prepare_in_compute_encoder(hold, compute_encoder.as_ref())
+                        })?;
                     }
                     if let Some(e) = &compute_encoder {
                         e.encode(OnFault::Return, ComputeCmd::EndEncoding)?;
@@ -146,6 +200,9 @@ impl<P: Platform> GpuTask<P> {
                     e.encode(OnFault::Return, ComputeCmd::EndEncoding),
                 )?;
             }
+            if traced && let Some(m) = gpu_marks.get_mut(0) {
+                *m = crate::trace::now().saturating_sub(gpu_started);
+            }
             sync.value = core
                 .paging_counter
                 .fetch_add(1, Ordering::SeqCst)
@@ -155,21 +212,57 @@ impl<P: Platform> GpuTask<P> {
                 let signalled = b.encode_signal(event, sync.value);
                 hold.cleanup_step(&mut encoded, signalled)?;
             }
+            if traced && let Some(m) = gpu_marks.get_mut(1) {
+                *m = crate::trace::now().saturating_sub(gpu_started);
+            }
+            // The staging regions the blits read go once the buffer completes. A raise in adding
+            // the handler drops them at once, with the buffer's page-in raised anyway.
+            if let Some(b) = &command_buffer
+                && let Some(kept) = route.kept()
+            {
+                let added = b.add_completed_handler(OnFault::Return, Box::new(move |_| drop(kept)));
+                hold.cleanup_step(&mut encoded, added)?;
+            }
             if let Some(b) = &command_buffer {
                 hold.cleanup_step(&mut encoded, b.commit(OnFault::Return))?;
+            }
+            if traced && let Some(m) = gpu_marks.get_mut(2) {
+                *m = crate::trace::now().saturating_sub(gpu_started);
+                if *m >= SLOW_CPU_PAGING_NS {
+                    // pagegpu: task id, then ns from the GPU paging's start to: its encoders
+                    // ended, its signal encoded, its commit
+                    let mut values = [0u64; 4];
+                    values[0] = u64::from(self.id());
+                    values[1..].copy_from_slice(&gpu_marks);
+                    crate::trace::event("pagegpu", &values);
+                }
             }
             // Every caller is under a handler (an exec's or an info's): the raise goes on
             encoded?;
             // Only when nothing raised
             sync.needs_sync = true;
+            mark(3);
         }
         // A handler that re-raises what it catches
         (|| -> RaiseResult<_> {
             for r in &cpu_resources {
+                let before = if traced { crate::trace::now() } else { 0 };
                 r.prepare_with_cpu(hold)?;
+                if traced {
+                    let took = crate::trace::now().saturating_sub(before);
+                    if took >= SLOW_CPU_PAGING_NS {
+                        // pagecpu: task id, ns one resource's CPU paging took, its kind
+                        crate::trace::event_text(
+                            "pagecpu",
+                            &[u64::from(self.id()), took],
+                            r.kind_name(),
+                        );
+                    }
+                }
             }
             Ok(())
         })()?;
+        mark(4);
         for (reference, resource) in &invalidated_resources {
             if let Some(r) = resource {
                 r.set_is_guest_valid(false);
@@ -189,6 +282,30 @@ impl<P: Platform> GpuTask<P> {
                     self.id()
                 );
             }
+        }
+        mark(5);
+        if traced {
+            // pagein: task id; blit, compute, CPU-paged and guest-invalidated resource counts;
+            // then ns from the start to: the prepare lock taken, the resources looked up, the
+            // paging command buffer made, the GPU paging committed, the CPU paging done, the
+            // invalidations done (0: not reached)
+            let counts = [
+                blit_resources.len(),
+                compute_resources.len(),
+                cpu_resources.len(),
+                invalidated_resources.len(),
+            ];
+            let mut values = [0u64; 11];
+            values[0] = u64::from(self.id());
+            for (at, n) in counts.iter().enumerate() {
+                if let Some(v) = values.get_mut(at.wrapping_add(1)) {
+                    *v = u64::try_from(*n).unwrap_or(u64::MAX);
+                }
+            }
+            if let Some(tail) = values.get_mut(5..) {
+                tail.copy_from_slice(&marks);
+            }
+            crate::trace::event("pagein", &values);
         }
         Ok(sync)
     }
@@ -233,7 +350,19 @@ impl<P: Platform> GpuTask<P> {
             b.encode_wait(sync.event.as_ref().map(EventRef::Shared), sync.value)?;
         }
         if let Some(b) = &command_buffer {
-            b.add_completed_handler(OnFault::Return, completion_handler)?;
+            // Counted in flight, the task's and the process's, until it completes: a host page-in
+            // reads the guest's pages only where no page-out may still write them (`page_in`).
+            // The one handler, so the calls stay as they were.
+            let in_flight = Arc::clone(&core.pageouts_in_flight);
+            let counted = Arc::clone(&in_flight);
+            let handler: CompletedHandler = Box::new(move |info| {
+                counted.fetch_sub(1, Ordering::SeqCst);
+                page_in::pageout_completed();
+                completion_handler(info);
+            });
+            b.add_completed_handler(OnFault::Return, handler)?;
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            page_in::pageout_committed();
         }
         let mut blit_encoder: Option<P::BlitEncoder> = None;
         let mut compute_encoder: Option<P::ComputeEncoder> = None;

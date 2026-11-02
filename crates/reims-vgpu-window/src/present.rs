@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use ash::vk;
 
+use crate::env::Scaling;
 use crate::handle::{DrawnCursor, PixelRect};
+use crate::smooth::{PairMotion, SmoothDraw};
 
 /// How long the render thread waits before it draws again where no image came in time: about a
 /// refresh at 120 Hz. Before it answers [`Drawn::Retry`] for want of an image, the presenter has
@@ -57,6 +59,45 @@ pub trait Presenter: Send {
         region: PixelRect,
         cursor: Option<&DrawnCursor>,
     ) -> Drawn;
+
+    /// [`draw`](Self::draw), with the guest's mode `guest` scaled into `region` as `scaling`
+    /// says ([`crate::geometry::Layout::scaled`]): a whole multiple drawn unfiltered, each guest
+    /// pixel an exact block ([`Scaling::Integer`]), or NIS's scaler ([`Scaling::Nis`]). By
+    /// default, [`draw`](Self::draw), filtered linearly.
+    fn draw_scaled(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: (Scaling, (u16, u16)),
+    ) -> Drawn {
+        let _ = scaled;
+        self.draw(drawable, region, cursor)
+    }
+
+    /// The draw in smooth motion (`crate::smooth`) of the guest's mode `guest`, scaled as
+    /// `scaled` says where given ([`draw_scaled`](Self::draw_scaled), else [`draw`](Self::draw)):
+    /// `smooth` says whether the guest presented a frame since the last draw and what to show.
+    /// The presenter keeps each real frame and measures it against the one before, and answers
+    /// the motion of the newest pair it measured since the last draw, where any. A draw it cannot
+    /// make as asked shows the latest frame. By default, the draw without smooth motion, and no
+    /// motion.
+    fn draw_smooth(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: Option<(Scaling, (u16, u16))>,
+        guest: (u16, u16),
+        smooth: SmoothDraw,
+    ) -> (Drawn, Option<PairMotion>) {
+        let _ = (guest, smooth);
+        let drawn = match scaled {
+            Some(scaled) => self.draw_scaled(drawable, region, cursor, scaled),
+            None => self.draw(drawable, region, cursor),
+        };
+        (drawn, None)
+    }
 }
 
 /// What makes a window's Vulkan surface, on its render thread: on Linux SDL's window, on macOS
@@ -101,11 +142,26 @@ impl Presenting {
     /// Has the presenter draw the current frame into an image of `drawable` pixels over
     /// `region`, with `cursor` over it: whether to draw again after [`RETRY`] (no image came in
     /// time). Nothing without a presenter.
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(dead_code, reason = "Linux's render thread draws with draw_with")
+    )]
     pub(crate) fn draw(
         &mut self,
         drawable: (u64, u64),
         region: PixelRect,
         cursor: Option<&DrawnCursor>,
+    ) -> bool {
+        self.draw_with(drawable, region, cursor, None)
+    }
+
+    /// [`draw`](Self::draw), scaled as `scaled` says where given ([`Presenter::draw_scaled`]).
+    pub(crate) fn draw_with(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: Option<(Scaling, (u16, u16))>,
     ) -> bool {
         if self.ended {
             return false;
@@ -113,7 +169,43 @@ impl Presenting {
         let Some(presenter) = self.presenter.as_mut() else {
             return false;
         };
-        let drawn = presenter.draw(drawable, region, cursor);
+        let drawn = match scaled {
+            Some(scaled) => presenter.draw_scaled(drawable, region, cursor, scaled),
+            None => presenter.draw(drawable, region, cursor),
+        };
+        self.after(drawn)
+    }
+
+    /// [`draw_with`](Self::draw_with) in smooth motion ([`Presenter::draw_smooth`]), with the
+    /// motion the presenter measured.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only Linux's render thread draws in smooth motion"
+        )
+    )]
+    pub(crate) fn draw_smooth(
+        &mut self,
+        drawable: (u64, u64),
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        scaled: Option<(Scaling, (u16, u16))>,
+        (guest, smooth): ((u16, u16), SmoothDraw),
+    ) -> (bool, Option<PairMotion>) {
+        if self.ended {
+            return (false, None);
+        }
+        let Some(presenter) = self.presenter.as_mut() else {
+            return (false, None);
+        };
+        let (drawn, motion) =
+            presenter.draw_smooth(drawable, region, cursor, scaled, guest, smooth);
+        (self.after(drawn), motion)
+    }
+
+    /// What follows a draw that did `drawn`: whether to draw again after [`RETRY`].
+    fn after(&mut self, drawn: Drawn) -> bool {
         if drawn == Drawn::Ended {
             self.presenter = None;
         }

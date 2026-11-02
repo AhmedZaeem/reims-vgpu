@@ -36,6 +36,9 @@ pub use host_os::dirty;
 /// (`os/linux/import.rs`).
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::learn_view_imports;
+/// NVIDIA Image Scaling's scaler for the window, on Linux (`os/linux/nis.rs`).
+#[cfg(target_os = "linux")]
+pub use host_os::nis;
 /// The loader the runtime opens, for `crate::host_gpus`'s own instances.
 #[cfg(target_os = "linux")]
 pub(crate) use host_os::open_loader;

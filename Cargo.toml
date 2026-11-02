@@ -25,6 +25,9 @@ publish = false
 license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 
 [workspace.dependencies]
+# NVIDIA Image Scaling's scaler for the window on Linux, compiled from GLSL to SPIR-V at build time
+# (reims-vgpu-vulkan/build.rs).
+naga = { version = "26", default-features = false, features = ["glsl-in", "wgsl-in", "spv-out"] }
 reims-vgpu-core = { path = "crates/reims-vgpu-core" }
 reims-vgpu-metal = { path = "crates/reims-vgpu-metal" }
 # Without their default features: each member that wants SDL3's macOS window asks for it
@@ -137,3 +140,8 @@ debug-assertions = true
 # suite's `checked` pass leaves them off, and release has none at all (D36).
 [profile.checked.package.objc2]
 debug-assertions = false
+
+# Local work on metal2vulkan (NVIDIA discrete-GPU copy paths), built in place of the pinned commit.
+[patch."https://github.com/steelbrain/metal2vulkan"]
+metal2vulkan = { path = "../metal2vulkan-integ/crates/metal2vulkan" }
+metal2vulkan-runtime = { path = "../metal2vulkan-integ/crates/metal2vulkan-runtime" }

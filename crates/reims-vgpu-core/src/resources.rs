@@ -48,6 +48,7 @@ pub mod heap;
 pub mod host;
 pub mod icb;
 pub mod manager;
+pub mod page_in;
 pub mod resource;
 pub mod texture;
 pub mod validity;

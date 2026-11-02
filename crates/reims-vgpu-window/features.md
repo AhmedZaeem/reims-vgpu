@@ -22,6 +22,9 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `REIMS_VGPU_WINDOW_BORDERLESS=1` | borderless windows that fill their screens |
 | `REIMS_VGPU_WINDOW_SCREENS=1,0` | display i opens on the host screen the list's i-th entry names |
 | `REIMS_VGPU_WINDOW_REFRESH=120` | the refresh rate of the modes offered to the guest |
+| `REIMS_VGPU_WINDOW_SCALE=integer` | the image at the largest whole multiple of the guest's mode, each guest pixel an exact block (on Linux; "On Linux" below) |
+| `REIMS_VGPU_WINDOW_SCALE=nis` | the image scaled by NVIDIA Image Scaling where it is 1 to 2 times the guest's mode (on Linux; "On Linux" below) |
+| `REIMS_VGPU_WINDOW_SMOOTH=interpolate`, `=extrapolate` | frames generated between the guest's while the picture moves (on Linux, with NVIDIA's optical flow; "On Linux" below) |
 | `resolution=2560x1600`, `resolution=2560x1600@200`, `resolution=host` | the guest's mode, and the density it is told (QEMU's apple-gfx property; 1920x1080 at 1× by default) |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
 
@@ -30,7 +33,9 @@ Unset or unparsable values give the defaults below.
 `test: env::the_window_is_appkits_unless_sdl_is_named`,
 `test: env::borderless_takes_the_usual_words`,
 `test: env::the_screen_list_is_all_or_nothing`,
-`test: env::the_refresh_rate_is_a_positive_rate_up_to_1000`
+`test: env::the_refresh_rate_is_a_positive_rate_up_to_1000`,
+`test: env::scaling_is_linear_unless_integer_or_nis_is_named`,
+`test: smooth::the_mode_is_off_unless_named`
 
 ## Opening
 
@@ -338,6 +343,55 @@ runtime's own device. The switches above apply, and `resolution=` too.
 - Sharp at any scale, fractional ones included: one drawable pixel per
   screen pixel, the swapchain made again whenever the window's pixels
   change, across screens and scale changes. `manual`
+- Integer scaling (`REIMS_VGPU_WINDOW_SCALE=integer`), for a guest mode the
+  screen holds whole: the image is the largest whole multiple of the guest's
+  mode the window holds (a 1280x720 guest twice on a 2560x1440 screen), each
+  guest pixel an exact block of the screen's, unfiltered, centred between
+  black bars, so text at a low guest mode stays crisp. The frame is drawn at
+  the guest's own size, with the display's gamma and colour matrix and the
+  cursor, into a texture of the window's, then blitted into the swapchain's
+  image without a filter on the presenting queue. A mode larger than the
+  window is fitted and filtered as without it; the switch off, the picture
+  is one pass as above.
+  `test: geometry::integer_scaling_fills_a_whole_multiple`,
+  `test: geometry::integer_scaling_centres_the_largest_whole_multiple`,
+  `test: geometry::integer_scaling_fits_a_mode_larger_than_the_window`,
+  `manual` (blocks exact, bars black, the cursor over the image)
+- NIS scaling (`REIMS_VGPU_WINDOW_SCALE=nis`): the image fitted as without
+  it, and, where that fit is 1 to 2 times the guest's mode on each axis,
+  scaled and sharpened by NVIDIA Image Scaling's scaler (NIS 1.0.3, at its
+  middle sharpness) in place of the filter. The frame is drawn at the guest's
+  own size, as for integer scaling, into a texture of the window's; on the
+  presenting queue NIS's compute pass scales it into an image of the fit's
+  size, which is blitted into the swapchain's image between black bars. Any
+  other ratio, or a device that refuses the scaler's objects, is filtered as
+  without it.
+  `test: geometry::nis_scales_a_fit_of_one_to_two_times`, `manual` (edges
+  sharpened without halos, bars black, the cursor over the image)
+- Smooth motion (`REIMS_VGPU_WINDOW_SMOOTH=interpolate` or `extrapolate`), on
+  a device with `VK_NV_optical_flow`, which the library then makes an
+  optical-flow queue for: while the picture moves, the window shows frames it
+  makes between the guest's, at the screen's refresh (60 Hz, or
+  `REIMS_VGPU_WINDOW_REFRESH`'s). Each real frame is kept without the cursor
+  and the optical flow between the last two measured on the GPU's
+  optical-flow engine; a made frame warps them along the flow, falling back to
+  the nearer real frame where the flow does not hold up, with the guest's
+  cursor drawn over it at its real place, scaled as the window's scaling says.
+  `interpolate` shows frames between the last two real ones, a guest frame
+  behind; `extrapolate` carries the latest on along its motion, with no delay,
+  for at most one present interval. Nothing is made on a still picture, across
+  a scene cut, until two moving pairs in a row, or within 300 ms of a key
+  going down: then every refresh shows the guest's latest frame, drawn as
+  without it, so text and typing stay exact. Ctrl+Alt+M turns it off, and on
+  again (the key reaches the guest too). Without the variable, or on a device
+  without optical flow, nothing changes.
+  `test: smooth::the_gate_opens_on_motion_alone`,
+  `test: smooth::nothing_is_generated_just_after_a_key`,
+  `test: smooth::pair_motion_reads_a_pairs_flow`,
+  `test: smooth::the_controller_follows_the_gate_and_the_pacer`,
+  `test: native::linux::render::a_refresh_draws_what_stands`, `manual` (a scroll and
+  a window drag move smoothly at the refresh, typing shows exactly, Ctrl+Alt+M
+  switches, the cursor never smears)
 - The window resizes freely, keeping the guest's ratio between black bars,
   and follows the guest's mode until the person resizes it (a compositor's
   rounding by a point is not the person's).
