@@ -1,5 +1,20 @@
 # reims-vgpu
 
+> ## ⚠️ This is a fork. This branch is upstream, unchanged except for this note.
+>
+> This fork follows [steelbrain/reims-vgpu](https://github.com/steelbrain/reims-vgpu). The branch
+> `upstream` is upstream's `master` as of 2026-12-05 (`d3a3a3000`), with nothing changed but this
+> notice. On a Linux host with an NVIDIA RTX A5000 Laptop GPU it was built as is, installed and
+> booted an x86-64 macOS 26 guest.
+>
+> **The fork's own changes live on the branch
+> [`steelbrain/rtx-a5000-ai-edits`](https://github.com/AhmedZaeem/reims-vgpu/tree/steelbrain/rtx-a5000-ai-edits),
+> which was written with AI coding agents (Claude). USE IT AT YOUR OWN DISCRETION AND AT YOUR OWN
+> RISK:** it was made and tested on one machine only (RTX A5000 Laptop GPU), was never reviewed by
+> the upstream maintainers, and is based on upstream as of 2026-11-01, thousands of commits behind
+> this branch. Its README lists what it changes, among them frame generation (smooth motion) from
+> NVIDIA's optical flow, which upstream does not have.
+
 [![License: GPL-2.0-or-later OR LGPL-3.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later%20OR%20LGPL--3.0--or--later-blue.svg)](LICENSE) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/D2AM9mrDgs)
 
 > **Beta.** reims-vgpu has largely stabilized. We're now working through differences between
