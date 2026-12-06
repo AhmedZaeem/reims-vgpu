@@ -335,14 +335,20 @@ Probe: `oracle_passes DEVICE features`.
 | raster-order-group pipeline | made (`areRasterOrderGroupsSupported` 1) | made (1) | made (1) |
 | `supportsTileShaders`, `supportsImageBlocks` (SPI) | 0, 0 | 0, 0 | 1, 1 |
 
-Our stack: metal2vulkan's runtime refuses a memoryless texture at its create (`Gap::MemorylessTexture`,
-at pin 208360ab6d), so our device answers nil to it, counted under `rt-refused-gap`
-(`rt_platform/unbuilt.rs`, `rt_refused_texture_create`). The lane answers `isFramebufferReadSupported`
+Our stack: an x86-64 guest's bundle ends the process at a memoryless texture's descriptor with
+Metal's words, as both x86 GPUs do (`guest/bundle/src/RgfxTexture.mm`,
+`rgfxEndAtInvalidTextureDescriptor`), so none reaches the host. An arm64 guest, whose texture
+rules are an Apple GPU's, sends one, and metal2vulkan's runtime makes it, an image in device memory
+of its own as a Private texture's (from pin 19faf24364; before it, the runtime refused it,
+`Gap::MemorylessTexture`, and the device answered nil). Where it answers otherwise than Metal is
+in [accuracy-ledger.md](../accuracy-ledger.md), "What the platform has not built, and what rt
+refuses". One placed in a heap is made too, at any offset, taking none of the heap, as the M3's
+is. The lane answers `isFramebufferReadSupported`
 no to an x86-64 guest, as AMD does *(class 2: the Vulkan platform's fetch costs most)*, and the
 host GPU's answer to an arm64 guest, as the M3 does (`device_info.rs`, `lane_flags`). It answers
 `supportsTileShaders` and `supportsImageBlocks` no, as both x86 GPUs do (4ee4bcaf0). **Relaxation: none.** With no
 Apple family claimed, guests should ask for none of these; a guest that makes a memoryless
-texture ends on x86 and is answered nil by ours.
+texture ends on x86, and on arm64 is made by ours.
 
 ## Q6: hazard tracking
 
@@ -2279,7 +2285,7 @@ unchanged. The M3 Max keeps the GPU's writes out under bit 24 and over read-only
 
 What our stack does, on every host: the rt platform makes read-only memory (a no-copy buffer or
 heap of bit 24, and pages the process maps read-only) over a copy of its pages whose GPU writes
-it drops, the pages written whole into the copy at each commit that uses it, so the CPU and the
+it drops, the pages written into the copy at each commit that uses it, so the CPU and the
 command buffers committed after a GPU write read the pages' bytes (accuracy-ledger.md,
 `read-only-pages-written`; `crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes
 dropped"). Every GPU write into it completes, dropped: a kernel's and a blit's, as the M3 Max's

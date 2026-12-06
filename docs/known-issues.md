@@ -103,6 +103,13 @@ memory is used behind that figure: over two of those 4K plays it grew by 11.5 Gi
 available memory didn't drop and its committed memory didn't rise. We haven't measured this on an
 NVIDIA or AMD card on a Windows host.
 
+With Mesa 26.2 on a Windows host, a VP9 video whose picture gets smaller partway through, on a
+frame that isn't a key frame, shows old pictures from that frame on, most likely until its next
+key frame. Mesa's Direct3D 12 video driver turns that frame down and still reports it decoded, so
+nothing tells the guest. Mesa 26.3 changes the code that turns it down; we haven't tried 26.3 yet.
+We've seen this on an Intel UHD 630 with Mesa 26.2.7. VP9 videos that keep one size aren't
+affected.
+
 ## Some video formats don't use your GPU
 
 Your GPU may decode or encode video formats that the guest doesn't get from it. For most of these,
@@ -229,6 +236,32 @@ other hosts yet.
 macOS gets that 2 ms from its own driver for the VM's sound device, which reports the same figure
 whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
 don't have yet. We don't know of a workaround.
+
+## Deleting files in macOS doesn't make the VM's disk file smaller
+
+A VM's disk file grows as macOS writes to it, and keeps its size when you delete files in the
+guest: we don't pass macOS's TRIM requests on to the file, because on one of our Linux test hosts
+they held the guest's disk still for seconds at a time. macOS writes new files over the space it
+freed, so the file grows to about the most the guest has held at once, and no further. In our
+test, a new 4 GiB file took only 0.1 GiB more on the host, written over space macOS had freed.
+
+## VMs made before NVMe became the default move their disk to NVMe
+
+New Intel Mac VMs have their disk on NVMe. In our tests it did small random reads 1.7 to 2.9
+times as fast as SATA, and small random writes 2.9 to 3.7 times as fast. A VM made earlier moves
+its disk from SATA to NVMe by itself the next time you start it, and the start tells you it did.
+If the VM still has an installer attached, its disk stays on SATA until you eject the installer,
+and moves at the start after that.
+
+To keep a VM on SATA, or to move it back after the move:
+
+```sh
+reims-ctl set mac --disk-controller ahci
+```
+
+A VM set to SATA stays on SATA. You can also pick the disk controller in the VM's edit form. If
+an older reims-ctl saves the VM's settings, it forgets the SATA choice, and the VM moves to NVMe
+again at its next start with this one.
 
 ## QEMU uses more memory than you gave the VM
 

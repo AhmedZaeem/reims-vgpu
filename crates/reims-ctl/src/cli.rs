@@ -18,10 +18,11 @@ const AFTER_HELP: &str = if cfg!(windows) {
      `reims-ctl command NAME` prints the QEMU command a VM runs, for scripts of your own."
 };
 
-/// What `reims-ctl --version` says: the package's version and the build's stamp, the commit its
-/// checkout was at, `-dirty` where it had local changes (`build_stamp.rs`).
+/// What `reims-ctl --version` says: the build's version, its commit's date and short hash, and
+/// the build's stamp, the commit its checkout was at, `-dirty` where it had local changes
+/// (`build_stamp.rs`).
 pub const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
+    env!("REIMS_CTL_VERSION"),
     " (",
     env!("REIMS_CTL_STAMP"),
     ")"
@@ -105,7 +106,9 @@ pub enum Cmd {
         #[arg(long, value_enum)]
         protocol: Option<view::Protocol>,
     },
-    /// Print the QEMU command that runs a VM, as a shell script
+    /// Print the QEMU command that runs a VM, as a shell script. It first writes the files that
+    /// command reads and only a start would make: the graphics option ROM, and an arm64 VM's boot
+    /// bundle and trimmed auxiliary storage
     Command {
         name: String,
         /// Write it to this file (executable) instead
@@ -270,17 +273,24 @@ fn report_help() -> String {
     )
 }
 
-/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_STALE`], then
-/// [`UPDATE_MIGRATIONS`].
+/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_PACKAGED`],
+/// [`UPDATE_STALE`], then [`UPDATE_MIGRATIONS`].
 fn update_help() -> String {
     format!(
         "Where the checkout is already at the latest commit of the branch it follows, and \
          reims-ctl and its QEMU were installed from that commit, update builds nothing and says \
-         so; {} in the checkout builds them again anyway.\n\n{UPDATE_STALE}\n\n\
-         {UPDATE_MIGRATIONS}",
+         so; {} in the checkout builds them again anyway.\n\n{UPDATE_PACKAGED}\n\n\
+         {UPDATE_STALE}\n\n{UPDATE_MIGRATIONS}",
         install::INSTALL_SCRIPT
     )
 }
+
+/// Where a system's package installed reims-ctl ([`crate::update::refuse_packaged`]).
+const UPDATE_PACKAGED: &str = "\
+Where reims-ctl and its QEMU are packages of the operating system, as Reims OS installs them, \
+the system's updates replace them: update builds nothing, names the command that updates the \
+system, which packaged.toml beside the package's bin directory gives, and exits with 1, so a \
+script can tell it from an update.";
 
 /// What a reims-ctl open since before an update refuses until it restarts
 /// ([`crate::update::refuse_replaced`]).
@@ -328,8 +338,11 @@ name; --add takes the ID of a device that isn't plugged in, too.
 A device a VM has is the guest's while the VM runs: QEMU takes it from this host's drivers, and \
 macOS in the guest drives it, as a Mac drives a device plugged into it. It comes back to this \
 host when the VM stops, or when you take it back. While the VM runs, --add and --remove attach \
-and detach it at once; either way the VM keeps it for its next start. A VM takes up to {max} \
-devices.
+and detach it at once; either way the VM keeps it for its next start.
+
+An x86-64 VM takes up to {x86} devices, and an arm64 VM up to {arm}. An x86-64 VM given any \
+device starts with room for at least {free} more, so you can add them while it runs; one you add \
+when there's no room left joins the guest at the VM's next start, which makes room again.
 
 A device is known by its vendor and product IDs, so the VM has it in any port. Where this host \
 has two devices with the same IDs, the one you give is known by its port too, and the VM has it \
@@ -344,7 +357,9 @@ USB devices other than hubs to the kvm group and to the user at this host's scre
 
 Over SSH, without a session at the screen, you need to be in the kvm group (sudo usermod -aG \
 kvm $USER, then log in again).",
-        max = vm::USB_DEVICES_MAX,
+        x86 = crate::usb::devices_max(Profile::Q35X86_64),
+        arm = crate::usb::devices_max(Profile::VmappleArm64),
+        free = crate::usb::FREE_AT_START,
         file = crate::usb::UDEV_RULE_FILE,
         rule = crate::usb::UDEV_RULE,
     )
@@ -731,6 +746,12 @@ pub struct CreateArgs {
     /// installer downloads no update
     #[arg(long, requires = "macos")]
     pub offline: bool,
+    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
+    /// `zh-Hans:252`): its screens come in that language instead of asking which one to use.
+    /// Empty (the default) sets none, so it asks. It shapes the OpenCore image reims-util makes,
+    /// so it is refused with an image of your own (--opencore) and with --ipsw, which sets none
+    #[arg(long, default_value = "", conflicts_with_all = ["opencore", "ipsw"])]
+    pub prev_lang: String,
     /// An installer image of your own, attached as a disk: a raw image, such as a recovery
     /// image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory
     #[arg(long)]
@@ -818,7 +839,8 @@ pub struct SetArgs {
     pub displays: Option<u32>,
     /// The system disk's controller: ahci (SATA), nvme or virtio (virtio-blk, tried with an
     /// installed macOS 26 alone). Once macOS is installed, eject the installer before a move, or
-    /// OpenCore may start it
+    /// OpenCore may start it. A VM made before NVMe was the default moves to NVMe by itself at
+    /// its first start with no installer attached; ahci keeps it on SATA
     #[arg(long)]
     pub disk_controller: Option<String>,
     /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points:
@@ -1024,6 +1046,8 @@ pub fn main(cli: Cli) -> Result<i32> {
             commit,
             shell,
         } => {
+            // The record names the install's commit once the steps below are done
+            // (install::Install::save_around), so a failed one leaves `update` to run again.
             install::Install {
                 repo: repo.clone(),
                 commit,
@@ -1031,27 +1055,30 @@ pub fn main(cli: Cli) -> Result<i32> {
                 installed_at: runtime::now_stamp("%Y-%m-%d %H:%M:%S %z"),
                 shell: shell.unwrap_or_default(),
             }
-            .save()?;
-            // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
-            if Profile::supported_on(host).contains(&Profile::VmappleArm64)
-                && !crate::ambrosia::is_kept()
-            {
-                println!(
-                    "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
-                    crate::ambrosia::VERSION
-                );
-                crate::ambrosia::image()?;
-            }
-            // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
-            // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
-            if host.default_profile() == Some(Profile::Q35X86_64) || reims_util::beside().is_some()
-            {
-                println!(
-                    "==> Installing reims-util at {} (cargo install)",
-                    &reims_util::REV[..7]
-                );
-                reims_util::install(&repo)?;
-            }
+            .save_around(|| {
+                // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
+                if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+                    && !crate::ambrosia::is_kept()
+                {
+                    println!(
+                        "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
+                        crate::ambrosia::VERSION
+                    );
+                    crate::ambrosia::image()?;
+                }
+                // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
+                // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
+                if host.default_profile() == Some(Profile::Q35X86_64)
+                    || reims_util::beside().is_some()
+                {
+                    println!(
+                        "==> Installing reims-util at {} (cargo install)",
+                        &reims_util::REV[..7]
+                    );
+                    reims_util::install(&repo)?;
+                }
+                Ok(())
+            })?;
         }
     }
     let _ = bool_arg;
@@ -1072,10 +1099,20 @@ pub fn script_comment(vm: &Vm) -> String {
             "With no screen here, it runs headless under -display none".into()
         }
     };
+    // The command has the disk on NVMe where the start moves it there, which only the start
+    // saves (runtime::invocation_for_print).
+    let moved = match &vm.config.q35 {
+        Some(q) if q.moves_to_nvme() => {
+            "\nIts disk is on NVMe here: its settings name no disk controller, so reims-ctl start \
+             moves the disk from SATA to NVMe, and saves that in its settings."
+        }
+        _ => "",
+    };
     format!(
-        "{}: the QEMU command reims-ctl {} runs for this VM.\n{screen}; QMP is at the -qmp socket.",
+        "{}: the QEMU command reims-ctl {} runs for this VM.\n{screen}; QMP is at the -qmp \
+         socket.{moved}",
         vm.name(),
-        env!("CARGO_PKG_VERSION")
+        env!("REIMS_CTL_VERSION")
     )
 }
 
@@ -1232,6 +1269,7 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     });
     s.opencore = abs(&a.opencore);
     s.installer = abs(&a.installer);
+    s.prev_lang = a.prev_lang.trim().to_string();
     s.ipsw = a.ipsw.as_deref().map(|i| {
         if crate::ipsw::is_path(i) {
             paths::absolute(i).display().to_string()
@@ -1446,6 +1484,17 @@ fn window_sizes_named(d: &vm::Display) -> String {
     }
 }
 
+/// The system disk's controller as [`describe`] says it: the one it is on, and for a VM whose
+/// settings name none, when a start moves it to NVMe (`Q35::moves_to_nvme`).
+fn controller_named(q: &vm::Q35) -> String {
+    let now = q.controller().describe();
+    match q.disk_controller {
+        Some(_) => now.to_string(),
+        None if q.installer.is_none() => format!("{now}, NVMe from its next start"),
+        None => format!("{now}, NVMe from its first start after its installer is ejected"),
+    }
+}
+
 /// Lines describing a VM, for `show` and the interface's details: its state as QEMU's pid has
 /// it, paused where `full` says the host's disk is full ([`runtime::DiskFull`]).
 pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(String, String)> {
@@ -1469,7 +1518,7 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             format!(
                 "{disk_name} ({}, {})",
                 c.disk_format.as_str(),
-                q.disk_controller.describe()
+                controller_named(q)
             ),
         ),
         None => add("disk", format!("{disk_name} ({})", c.disk_format.as_str())),
@@ -1728,7 +1777,7 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(d) = &a.disk_controller {
         let d = vm::DiskController::parse(d)?;
         match &mut c.q35 {
-            Some(q) => q.disk_controller = d,
+            Some(q) => q.disk_controller = Some(d),
             None => bail!("{}: --disk-controller is for x86-64 VMs", c.name),
         }
     }
@@ -1804,10 +1853,15 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         if !running {
             match opencore::renew(&mut vm, None, &mut |p| println!("{name}: {p}")) {
                 Ok(s) => println!("{s}"),
-                Err(e) => eprintln!(
-                    "warning: {name}: its OpenCore image is made for other graphics, and a new \
-                     one couldn't be made ({e:#}): reims-ctl update-opencore {name} makes it"
-                ),
+                Err(e) => {
+                    let first =
+                        reims_util::before_update_opencore(reims_util::stale_note().as_deref());
+                    eprintln!(
+                        "warning: {name}: its OpenCore image is made for other graphics, and a \
+                         new one couldn't be made ({e:#}): {first}reims-ctl update-opencore \
+                         {name} makes it"
+                    )
+                }
             }
         } else if let Some(w) = opencore::missing_guest_kexts(&vm) {
             println!("{name}: {w}");
@@ -2831,6 +2885,58 @@ mod tests {
         }
     }
 
+    /// `create` takes the installer's language where given, and none when left out, so a VM
+    /// without it keeps asking; an image of your own and an IPSW restore keep or have no
+    /// language, so `--prev-lang` is refused with them.
+    #[test]
+    fn create_takes_the_installers_language_where_given() {
+        let create = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Some(Cmd::Create(a)) => *a,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            create(&["reims-ctl", "create", "t", "--macos", "26"]).prev_lang,
+            ""
+        );
+        assert_eq!(
+            create(&[
+                "reims-ctl",
+                "create",
+                "t",
+                "--macos",
+                "26",
+                "--prev-lang",
+                "zh-Hans:252",
+            ])
+            .prev_lang,
+            "zh-Hans:252"
+        );
+        for argv in [
+            &[
+                "reims-ctl",
+                "create",
+                "t",
+                "--macos",
+                "26",
+                "--opencore",
+                "oc.qcow2",
+                "--prev-lang",
+                "en-US:0",
+            ][..],
+            &[
+                "reims-ctl",
+                "create",
+                "t",
+                "--ipsw",
+                "latest",
+                "--prev-lang",
+                "en-US:0",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
     /// `set --displays` takes 1 to 4 on reims-vgpu, and refuses more than one on VMware SVGA,
     /// which has one; a refused set saves nothing.
     #[test]
@@ -2870,6 +2976,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count(), 1);
+    }
+
+    /// A VM's summary says when its SATA disk moves to NVMe: at its next start where its
+    /// settings name no controller, and after its installer is ejected where it has one. `set
+    /// --disk-controller ahci` saves SATA, which then stays, and the summary says SATA alone.
+    #[test]
+    fn the_summary_says_when_a_sata_disk_moves_and_set_ahci_keeps_it() {
+        let env = Env::new("set-disk-controller");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let host = Host::current();
+        let disk = |vm: &Vm| {
+            let said = describe(vm, host, None);
+            said.into_iter().find(|(k, _)| k == "disk").unwrap().1
+        };
+        let mut vm = Vm::load(&dir).unwrap();
+        assert_eq!(
+            disk(&vm),
+            "disk.qcow2 (qcow2, SATA, NVMe from its next start)"
+        );
+        vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
+        assert_eq!(
+            disk(&vm),
+            "disk.qcow2 (qcow2, SATA, NVMe from its first start after its installer is ejected)"
+        );
+        set(
+            set_args(&["reims-ctl", "set", "t", "--disk-controller", "ahci"]),
+            host,
+        )
+        .unwrap();
+        let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        assert!(file.contains("disk_controller = \"ahci\"\n"), "{file}");
+        assert_eq!(disk(&Vm::load(&dir).unwrap()), "disk.qcow2 (qcow2, SATA)");
+        set(
+            set_args(&["reims-ctl", "set", "t", "--disk-controller", "nvme"]),
+            host,
+        )
+        .unwrap();
+        assert_eq!(disk(&Vm::load(&dir).unwrap()), "disk.qcow2 (qcow2, NVMe)");
     }
 
     /// `set --refresh-rate` takes a number of hertz, which the VM's settings keep and its summary

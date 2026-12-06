@@ -35,10 +35,11 @@
 //!   which the swapchain reports to rt, rt's `Device::report_loss`), and how many of its command
 //!   buffers were committed and not complete then, the one failing among them ([`DeviceLoss`]).
 //!   Where rt named the call, the fault's lines follow it (`super::fault`): the driver's report
-//!   of the fault (rt's `DeviceLoss::fault`, or that rt read none), and each address it names
-//!   placed among the decoders' live objects and the blocks the host sees, with the nearest below
-//!   and above where none holds it, and among the tables' objects' ranges released before the
-//!   loss. Two lines follow, whether rt named the call or not: the command buffers committed and
+//!   of the fault (rt's `DeviceLoss::fault`, or that rt read none, then rt's record of the last
+//!   command buffers, read from the device), and each address it names placed among the
+//!   decoders' live objects and the blocks the host sees, with the nearest below and above where
+//!   none holds it, and among the tables' objects' ranges released before the loss. Two lines
+//!   follow, whether rt named the call or not: the command buffers committed and
 //!   not complete, the oldest committed first, each with its context, its commit's time and its
 //!   encoders' kinds, and, for one of the host's own, what its encoders render into and bind and
 //!   what its blits read and write, by the guest's ids and the host's roles (a window
@@ -110,7 +111,14 @@
 //!   or command predication, so no other reason holds; and it notes no way Metal's GPU fails a
 //!   command buffer from an encoder on, so `commit_part` never answers [`PartCut::Fails`] and
 //!   `fold`, the Vulkan platform's with nothing noted, lets the later part go. The guest buffer's
-//!   status, error, GPU times and handlers are core's, from its parts.
+//!   status, error, GPU times and handlers are core's, from its parts. Each part's entry in its
+//!   device's command buffers in flight says which part it is, by its number among the parts
+//!   committed, and how many there are, or have been so far while the last is to come
+//!   (`super::fault::CbParts`): a `split` or `commit_part` commits a part that is not the last.
+//! - **Its tag**: each commit gives rt's command buffer the guest's command buffer's object id
+//!   as its tag, by which rt's record of its queue's last command buffers names it
+//!   (`super::fault`'s docs, "rt's record of the last command buffers"); one of the host's own
+//!   keeps rt's 0.
 //! - **Protection options** other than 0 are unbuilt ([`Unbuilt::Protection`]): rt protects no
 //!   work, and the command buffer runs as one without them.
 //! - **The trace** (`core::trace`), where it is on: each command buffer's completion writes the
@@ -531,6 +539,12 @@ pub struct RtCommandBuffer {
     /// from was (`super::fault::Flights::resets`): its completion merges nothing back into the
     /// guest's pages once another came (`super::copied`'s docs, "Not after a reset").
     resets: u64,
+    /// Its command buffer's parts, which each part cut from it shares, for its entry in its
+    /// device's command buffers in flight (`super::fault::CbParts`): each commit counts one.
+    parts: Arc<super::fault::CbParts>,
+    /// Whether its commit is a cut's (`split`, `commit_part`), its part not its command buffer's
+    /// last.
+    cut: AtomicBool,
 }
 
 /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
@@ -824,6 +838,8 @@ impl RtCommandBuffer {
             escapes: OnceLock::new(),
             handed: Arc::default(),
             resets,
+            parts: Arc::default(),
+            cut: AtomicBool::new(false),
         }
     }
 
@@ -921,6 +937,7 @@ impl RtCommandBuffer {
                 let mut part =
                     RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
                 part.resets = self.resets;
+                part.parts = Arc::clone(&self.parts);
                 if let Some(escapes) = self.escapes.get() {
                     let _ = part.escapes.set(escapes.clone());
                 }
@@ -1381,8 +1398,14 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 self.kept.takes().take(&self.device);
                 // Not complete until its first completed handler runs, which a refusal never runs.
                 let loss = &self.failure.loss;
+                let work = self.failure.work.get();
+                let part = super::fault::PartOf {
+                    at: self.parts.committed(!self.cut.load(Ordering::Relaxed)),
+                    parts: Arc::clone(&self.parts),
+                };
                 let number = loss.flights.add(super::fault::Flight {
-                    cb: self.failure.work.get().map(|work| work.cb()),
+                    cb: work.map(|work| work.cb()),
+                    part: Some(part),
                     by: super::fault::CommittedBy::Platform,
                     committed: super::fault::wall_now(),
                     encoders,
@@ -1390,6 +1413,12 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 self.failure.flight.store(number, Ordering::SeqCst);
                 settle.number.store(number, Ordering::SeqCst);
                 loss.open.fetch_add(1, Ordering::SeqCst);
+                // rt's record of its queue's last command buffers, which rt reads at its commit,
+                // names it by the guest's command buffer (`super::fault`'s docs, "rt's record of
+                // the last command buffers").
+                if let Some(work) = work {
+                    self.rt.set_tag(work.cb());
+                }
                 let called = crate::core::trip::stamp();
                 if let Some(card) = &card {
                     card.commits();
@@ -1715,6 +1744,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 let Some(next) = self.next_part() else {
                     return Ok(None);
                 };
+                self.cut.store(true, Ordering::Relaxed);
                 self.commit(on)?;
                 Ok(Some(next))
             },
@@ -1748,6 +1778,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
             if let Some(reason) = self.kept_whole_by() {
                 return Ok(PartCut::Whole(reason));
             }
+            self.cut.store(true, Ordering::Relaxed);
             self.commit(on)?;
             Ok(PartCut::Cut)
         });
@@ -1998,6 +2029,7 @@ mod tests {
         let frame = failure(None);
         let listed = loss.flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::Platform,
             committed: 0,
             encoders: vec![clear, blit],
@@ -2696,6 +2728,11 @@ mod tests {
         assert_eq!(third.wait_until_completed(on), Ok(()));
         let statuses = [&first, &second, &third].map(|part| part.status());
         assert_eq!(statuses, [completed; 3]);
+        // The parts share their command buffer's count, which names each part in a loss's lines
+        // (`super::fault::PartOf`): three committed, the third by `commit`, the last.
+        let shared = [&second, &third].map(|part| Arc::ptr_eq(&part.parts, &first.parts));
+        assert_eq!(shared, [true; 2]);
+        assert_eq!(first.parts.read(), (3, true));
         // SAFETY: a Shared buffer's contents are mapped, 48 bytes long.
         let bytes = unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), 48) };
         assert_eq!(bytes, [0x5a; 48]);
@@ -2706,6 +2743,8 @@ mod tests {
         assert_eq!(let_go.commit_part(on), Ok(PartCut::Cut));
         assert_eq!(let_go.wait_until_completed(on), Ok(()));
         assert_eq!(let_go.status(), completed);
+        // A part cut and none after it: one committed, its last to come.
+        assert_eq!(let_go.parts.read(), (1, false));
 
         // Protection options.
         let protected = made();
@@ -2730,6 +2769,46 @@ mod tests {
         assert_eq!(protected.commit(on), Ok(()));
         assert_eq!(protected.wait_until_completed(on), Ok(()));
         assert_eq!(protected.status(), completed);
+    }
+
+    /// On the GPU the test holds, with no fault: each commit gives rt's command buffer the
+    /// guest's command buffer's object id as its tag (the module's docs, "Its tag"), each part
+    /// cut from it too, and rt's record of its queue's last command buffers names both parts by
+    /// it; one its caller named no work for keeps rt's 0.
+    #[test]
+    fn a_commit_tags_rt_s_command_buffer_with_the_guest_s_id_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = || {
+            let made = queue.command_buffer(on).expect("never a raise");
+            made.expect("a command buffer")
+        };
+        let id = 0x500_0000_0021;
+        // The guest's, in two parts: the first committed by `split`, the second by `commit`.
+        let first = made();
+        first.names_work(&Arc::new(WorkNames::new(id)));
+        assert_eq!(first.rt().tag(), 0, "tagged before its commit");
+        let second = first.split(on).expect("never a raise");
+        let second = second.expect("the next part");
+        assert_eq!(
+            second.rt().tag(),
+            0,
+            "the next part tagged before its commit"
+        );
+        assert_eq!(second.commit(on), Ok(()));
+        assert_eq!(second.wait_until_completed(on), Ok(()));
+        assert_eq!([&first, &second].map(|part| part.rt().tag()), [id; 2]);
+        // The host's own.
+        let host = made();
+        assert_eq!(host.commit(on), Ok(()));
+        assert_eq!(host.wait_until_completed(on), Ok(()));
+        assert_eq!(host.rt().tag(), 0);
+        // rt's record, read from the device as a loss with no fault report reads it.
+        let recent = device.rt().recent_command_buffers();
+        let tagged = recent.iter().filter(|recent| recent.tag == id).count();
+        assert_eq!(tagged, 2, "{recent:?}");
     }
 
     /// On the GPU the test holds, work committed on any command queue once a command buffer was

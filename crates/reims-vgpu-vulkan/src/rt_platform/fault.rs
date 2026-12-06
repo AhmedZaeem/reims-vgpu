@@ -9,7 +9,8 @@
 //! - **The report**: the driver's description, its vendor records (each one's text, code and
 //!   data), and how many accesses and instruction pointers it names. Where rt read none (the
 //!   device has no `VK_EXT_device_fault`, the read failed, or a window's swapchain met the loss
-//!   first and reported it to rt, with no report), the one line says so.
+//!   first and reported it to rt, with no report), the one line says so, and rt's record of the
+//!   last command buffers follows it (below), read from rt's device as the lines are written.
 //! - **Each access** the report names: its kind, address and precision as rt prints them, the
 //!   bytes it names ([`fault_range`]: the address rounded down to its precision, a power of two,
 //!   and that many bytes on), and where it lies ([`place`], [`Placement::text`]): inside which
@@ -41,6 +42,22 @@
 //!   names, the line then names the tables' live objects that lie in it ([`ExportedObject`]),
 //!   which the host's placement cannot place, each by its offset in the block, or says that none
 //!   does: an object no table stores, the host's own, is not among them.
+//! - **rt's record of the last command buffers** (`DeviceFault::recent`), one line each
+//!   ([`Recent`]): each live queue's last 8 command buffers committed, in rt's order, each with
+//!   its queue's number, its commit's age as rt read the record, whether it had retired, how many
+//!   pipeline states its encoders set, and the first 4 states set and the last 4 after them.
+//!   Where rt read no report, the watch reads the same record from rt's device
+//!   (`Device::recent_command_buffers`, [`FaultWatch::new`]), once, as the loss's lines are
+//!   written, and the lines name it alike; rt records no commit after the loss, so it names what
+//!   was committed up to it. Nothing is read for it before the loss.
+//!   rt names each by the tag its consumer gave it: a command buffer's is the guest's command
+//!   buffer's object id, which each part's commit gives it (`super::command`), and a pipeline
+//!   state's the guest's object id, which a decoder's table gives it as it stores the state
+//!   ([`name_compute_pipeline`], [`name_render_pipeline`]); the line names each so, by its
+//!   context, and one of tag 0, which no guest id tags, as the host's own. Each guest create makes
+//!   a state of its own over a state rt makes for it alone (rt's states of one content share only
+//!   their compiled pipelines, not their tag), so no two guest states share a tag. The tags cost
+//!   one relaxed store a commit and one a pipeline state's store, beside rt's record's own cost.
 //! - **What the placement saw**: the live objects of each kind, the decoders and contexts whose
 //!   tables were walked and those not walked, the live textures with no GPU range the platform
 //!   knows, the mapped blocks from each source, what the host does not see, and the released
@@ -159,7 +176,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use metal2vulkan_runtime as rt;
@@ -174,6 +191,8 @@ use super::RtObj;
 use super::buffer::{KnownBlocks, RtBuffer};
 use super::diag::Point;
 use super::heap::RtHeap;
+use super::pipeline::RtComputePipeline;
+use super::render_pipeline::RtRenderPipeline;
 use super::texture::RtTexture;
 
 /// How long the walk at the loss waits for the locks it takes (the module's docs, "Bounded
@@ -749,6 +768,114 @@ pub fn name_role_texture(texture: &RtObj<RtTexture>, role: Role) {
     texture.named().name_role(role);
 }
 
+/// Tells `state` the guest's id `id`, under which a decoder's table stores it: rt's tag of the
+/// state, which rt's record of the command buffers that set it names it by (the module's docs,
+/// "rt's record of the last command buffers"). One store.
+pub fn name_compute_pipeline(state: &RtObj<RtComputePipeline>, id: u64) {
+    state.rt().set_tag(id);
+}
+
+/// Tells `state` the guest's id `id`, under which a decoder's table stores it: rt's tag of the
+/// state, as [`name_compute_pipeline`]. One store.
+pub fn name_render_pipeline(state: &RtObj<RtRenderPipeline>, id: u64) {
+    state.rt().set_tag(id);
+}
+
+/// One command buffer of rt's record of a queue's last command buffers committed (rt's
+/// `DeviceFault::recent`, or rt's `Device::recent_command_buffers` where rt read no report; the
+/// module's docs, "rt's record of the last command buffers"), as its line names it: rt's
+/// `RecentCommandBuffer`'s fields, read out of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recent {
+    /// Its queue's number on the device, from 1 in the order the queues were made.
+    pub queue: u64,
+    /// Its tag: the guest's command buffer's object id, 0 for one of the host's own.
+    pub tag: u64,
+    /// Its commit's host time, in nanoseconds (rt's `host_time`).
+    pub committed: u64,
+    /// Whether it had retired as rt read the record.
+    pub retired: bool,
+    /// How many pipeline states its encoders set.
+    pub binds: u64,
+    /// The first states set, at most 4, by their tags.
+    pub first: Vec<rt::BoundState>,
+    /// The last states set after those, at most 4, by their tags.
+    pub last: Vec<rt::BoundState>,
+    /// The host time rt read the record at, in nanoseconds.
+    pub at: u64,
+}
+
+impl From<&rt::RecentCommandBuffer> for Recent {
+    fn from(recent: &rt::RecentCommandBuffer) -> Recent {
+        Recent {
+            queue: recent.queue,
+            tag: recent.tag,
+            committed: recent.committed,
+            retired: recent.retired,
+            binds: recent.binds,
+            first: recent.first.clone(),
+            last: recent.last.clone(),
+            at: recent.at,
+        }
+    }
+}
+
+impl Recent {
+    /// Its line's text after the head: the command buffer and the states, by the guest's ids that
+    /// tag them, each with its context, or as the host's own for a tag of 0.
+    fn text(&self) -> String {
+        let who = match self.tag {
+            0 => "a command buffer no guest id tags (the host's own)".to_owned(),
+            cb => format!(
+                "the guest's command buffer {cb:#x} of context {}",
+                context_of(cb)
+            ),
+        };
+        let retired = match self.retired {
+            true => "retired",
+            false => "not retired",
+        };
+        let mut text = format!(
+            "rt's record of queue {}: {who}, committed {} s before rt read the record, {retired}, \
+             {} pipeline states set",
+            self.queue,
+            seconds(self.at.saturating_sub(self.committed)),
+            self.binds
+        );
+        let states = |states: &[rt::BoundState]| {
+            let named = states.iter().map(|state| {
+                let (kind, tag) = match *state {
+                    rt::BoundState::Compute(tag) => ("compute", tag),
+                    rt::BoundState::Render(tag) => ("render", tag),
+                };
+                match tag {
+                    0 => format!("a {kind} pipeline state no guest id tags (the host's own)"),
+                    id => format!(
+                        "{kind} pipeline state {id:#x} of context {}",
+                        context_of(id)
+                    ),
+                }
+            });
+            named.collect::<Vec<_>>().join(", ")
+        };
+        if !self.first.is_empty() {
+            text += &format!("; the first: {}", states(&self.first));
+        }
+        if !self.last.is_empty() {
+            text += &format!("; the last after them: {}", states(&self.last));
+        }
+        text
+    }
+}
+
+/// The lines of rt's record of the last command buffers, `recent`, each after `head` and with its
+/// own `\n`: one a command buffer, in rt's order; none for an empty record.
+fn recent_lines(head: &str, recent: impl IntoIterator<Item = Recent>) -> Vec<String> {
+    (recent.into_iter())
+        .map(|recent| format!("{head}{}\n", recent.text()))
+        .collect()
+}
+
 /// How many released ranges a device's history keeps ([`Releases`]): the last so many, each older
 /// one dropped, counted.
 pub const RELEASES_KEPT: usize = 4096;
@@ -1207,12 +1334,67 @@ pub enum CommittedBy {
     SwapchainRetire,
 }
 
+/// The parts of a command buffer cut in parts (`super::command`'s docs, "Parts"), which each of
+/// its parts shares: how many were committed, and whether the last of them was, the command
+/// buffer's own commit rather than a cut. A load and a store or two each commit.
+#[derive(Debug, Default)]
+pub struct CbParts {
+    /// The parts committed.
+    committed: AtomicU32,
+    /// Whether its last part was committed.
+    whole: AtomicBool,
+}
+
+impl CbParts {
+    /// A part committed now, the command buffer's last where `last`: its number, from 1.
+    pub fn committed(&self, last: bool) -> u32 {
+        if last {
+            self.whole.store(true, Ordering::Relaxed);
+        }
+        (self.committed.fetch_add(1, Ordering::Relaxed)).saturating_add(1)
+    }
+
+    /// How many parts were committed, and whether the last of them was.
+    pub fn read(&self) -> (u32, bool) {
+        (
+            self.committed.load(Ordering::Relaxed),
+            self.whole.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Which part of its command buffer a command buffer in flight is ([`Flight::part`]): its number
+/// among the parts committed, from 1, and its command buffer's parts.
+#[derive(Clone, Debug)]
+pub struct PartOf {
+    /// Its number among the parts committed, from 1.
+    pub at: u32,
+    /// Its command buffer's parts.
+    pub parts: Arc<CbParts>,
+}
+
+impl PartOf {
+    /// What the line says after the command buffer's name: nothing for one never cut, its one
+    /// part its last; `, part 2 of 3` once its last part was committed; and, while its last is to
+    /// come, `, part 2 of the 2 committed so far`.
+    fn text(&self) -> String {
+        match self.parts.read() {
+            (1, true) => String::new(),
+            (n, true) => format!(", part {} of {n}", self.at),
+            (n, false) => format!(", part {} of the {n} committed so far", self.at),
+        }
+    }
+}
+
 /// A command buffer committed and not complete (the module's docs, "The command buffers in
 /// flight").
 #[derive(Debug)]
 pub struct Flight {
     /// The object id of the guest's command buffer, `None` for one of the host's own.
     pub cb: Option<u64>,
+    /// Which part of its command buffer it is, where the platform committed it; `None` for a
+    /// swapchain's clear, which is never cut.
+    pub part: Option<PartOf>,
     /// What committed it.
     pub by: CommittedBy,
     /// When it was committed: nanoseconds since 1970, on the wall clock.
@@ -1222,16 +1404,19 @@ pub struct Flight {
 }
 
 impl Flight {
-    /// The command buffer as the line names it.
+    /// The command buffer as the line names it, with which part of it it is where it was cut
+    /// ([`PartOf::text`]).
     fn who(&self) -> String {
-        match (self.cb, self.by) {
+        let who = match (self.cb, self.by) {
             (Some(cb), _) => format!(
                 "the guest's command buffer {cb:#x} of context {}",
                 context_of(cb)
             ),
             (None, CommittedBy::Platform) => "a command buffer of the host's own".to_owned(),
             (None, CommittedBy::SwapchainRetire) => SWAPCHAIN_RETIRE.to_owned(),
-        }
+        };
+        let part = self.part.as_ref().map_or_else(String::new, PartOf::text);
+        format!("{who}{part}")
     }
 
     /// Its encoders in order, as the line says them ([`EncoderNames::told`]): each run of encoders
@@ -1816,9 +2001,14 @@ impl rt::BlockMappings for Allocations {
     }
 }
 
+/// A read of rt's record of a device's last command buffers ([`Recent`]), as the device has it
+/// when called (rt's `Device::recent_command_buffers`).
+type ReadRecent = Arc<dyn Fn() -> Vec<Recent> + Send + Sync>;
+
 /// A device's watch for its loss's fault: rt's pool allocations, the blocks the device knows, its
-/// history of released ranges, and the decoders' tables to walk at the loss. A handle: its clones
-/// are the same watch.
+/// history of released ranges, the decoders' tables to walk at the loss, and the read of rt's
+/// record of the last command buffers where rt read no report. A handle: its clones are the same
+/// watch.
 #[derive(Clone, Default)]
 pub struct FaultWatch {
     /// rt's pool allocations still mapped.
@@ -1829,6 +2019,9 @@ pub struct FaultWatch {
     releases: Releases,
     /// The decoders' tables.
     tables: Arc<Mutex<Vec<Arc<dyn LiveObjects>>>>,
+    /// The read of rt's record of the device's last command buffers, which the lines name where
+    /// rt read no report of the fault; none in a default watch (`FaultWatch::default`).
+    recent: Option<ReadRecent>,
 }
 
 /// The note on an instruction pointer's line (the module's docs).
@@ -1837,13 +2030,21 @@ const NO_CODE_SEEN: &str = "none of the ranges the host sees holds shader code (
                             nothing), so this says only what lies around the address";
 
 impl FaultWatch {
-    /// A watch over `allocations`, the device's `BlockMappings`, and its known blocks `known`.
-    pub fn new(allocations: Arc<Allocations>, known: KnownBlocks) -> FaultWatch {
+    /// A watch over `allocations`, the device's `BlockMappings`, and its known blocks `known`,
+    /// whose lines, where rt read no report, name rt's record of the device's last command
+    /// buffers as `recent` reads it (rt's `Device::recent_command_buffers`), called only then,
+    /// once a loss's lines are written.
+    pub fn new(
+        allocations: Arc<Allocations>,
+        known: KnownBlocks,
+        recent: impl Fn() -> Vec<Recent> + Send + Sync + 'static,
+    ) -> FaultWatch {
         FaultWatch {
             allocations,
             known,
             releases: Releases::default(),
             tables: Arc::default(),
+            recent: Some(Arc::new(recent)),
         }
     }
 
@@ -1863,15 +2064,22 @@ impl FaultWatch {
     /// The fault's lines for the device on `gpu`, lost at `loss` on the wall clock, its report
     /// `fault` (rt's `DeviceLoss::fault`), each with its own `\n` (the module's docs): the report,
     /// each instruction pointer and each access placed, among what is live and what was released,
-    /// rt's placement of each address, and what the placement saw; one line where rt read no
-    /// report.
+    /// rt's placement of each address, rt's record of the last command buffers ([`Recent`]), and
+    /// what the placement saw. Where rt read no report, one line says so, and rt's record of the
+    /// last command buffers follows it, as the watch reads it from the device now
+    /// ([`FaultWatch::new`]): a line each, as the report's record gives them.
     pub fn lines(&self, gpu: &str, fault: Option<&rt::DeviceFault>, loss: u64) -> Vec<String> {
         let head = format!("reims-vgpu: the rt platform's device on {gpu} faulted: ");
         let Some(fault) = fault else {
-            return vec![format!(
+            let mut lines = vec![format!(
                 "{head}rt read no report of the fault (the device has no VK_EXT_device_fault, \
                  the read failed, or a window's swapchain reported the loss)\n"
             )];
+            // rt's record of each queue's last command buffers, which no report carries here.
+            if let Some(recent) = &self.recent {
+                lines.extend(recent_lines(&head, recent()));
+            }
+            return lines;
         };
         let vendor = (fault.vendor.iter())
             .map(|(text, code, data)| format!("{text:?} code {code:#x} data {data:#x}"))
@@ -1911,6 +2119,8 @@ impl FaultWatch {
             let exports = exports_text(&export_blocks(ranges), &exported);
             lines.push(format!("{head}rt places {place}{exports}\n"));
         }
+        // rt's record of each queue's last command buffers, by the guest's ids that tag them.
+        lines.extend(recent_lines(&head, fault.recent.iter().map(Recent::from)));
         let kept = kept_text(&released, dropped);
         lines.push(format!("{head}{seen}. {kept}\n"));
         lines
@@ -2326,14 +2536,21 @@ mod tests {
     /// A lost device's fault lines name the driver's report, place each instruction pointer with
     /// the note that the host sees no shader code, place each access among the tables' live
     /// objects and the blocks the host sees, and say what the placement saw; a decoder that went
-    /// is not walked.
+    /// is not walked, and the watch does not read rt's record of the last command buffers from
+    /// the device, which the report carries.
     #[test]
     fn a_lost_device_s_lines_name_the_driver_s_fault_and_place_it() {
         let allocations = Arc::new(Allocations::default());
         let private = (rt::MemoryClass::Private, 0x52_0000_0000, 0x100_0000);
         let shared = (rt::MemoryClass::Shared, 0x53_0000_0000, 0x100_0000);
         allocations.0.lock().extend([(7, private), (8, shared)]);
-        let watch = FaultWatch::new(Arc::clone(&allocations), KnownBlocks::default());
+        let reads = Arc::new(AtomicU32::new(0));
+        let read = Arc::clone(&reads);
+        let recent = move || {
+            read.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        };
+        let watch = FaultWatch::new(Arc::clone(&allocations), KnownBlocks::default(), recent);
         let in_export = exported(12, ObjectKind::Texture, 0x1_0000_0004, 0x100, 0x800);
         watch.watch(Arc::new(Tables {
             objects: vec![buffer(0x9, 0x1000, 0x1000)],
@@ -2374,6 +2591,7 @@ mod tests {
             instructions: vec![at(Kind::INSTRUCTION_POINTER_FAULT, 0xde_fe1f_bef0, 0x10)],
             vendor: vec![("mmu".to_owned(), 0x1f, 0x2)],
             places: Vec::new(),
+            recent: Vec::new(),
         };
         let lines = watch.lines("GPU (10de:2204)", Some(&fault), LOSS);
         let head = "reims-vgpu: the rt platform's device on GPU (10de:2204) faulted: ";
@@ -2452,6 +2670,11 @@ mod tests {
              their pointer, length 0x10000, at 0x6000000000), its first byte 0xde5100000 bytes \
              past the address); {NONE_RELEASED}\n"
         )));
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "rt's record read beside a report"
+        );
     }
 
     /// A millisecond, in nanoseconds.
@@ -2584,6 +2807,7 @@ mod tests {
             instructions: Vec::new(),
             vendor: Vec::new(),
             places: Vec::new(),
+            recent: Vec::new(),
         };
         let lines = watch.lines("GPU (10de:2204)", Some(&fault), LOSS);
         assert_eq!(lines.len(), 3, "{lines:#?}");
@@ -2798,6 +3022,7 @@ mod tests {
         };
         let oldest = flights.add(Flight {
             cb: Some(0x300_0000_0010),
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 40 * MS,
             encoders: vec![
@@ -2809,18 +3034,21 @@ mod tests {
         });
         let completed = flights.add(Flight {
             cb: Some(0x400_0000_0010),
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 30 * MS,
             encoders: Vec::new(),
         });
         flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 20 * MS,
             encoders: vec![EncoderNames::new(EncoderKind::Blit)],
         });
         flights.add(Flight {
             cb: Some(0x400_0000_0011),
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 10 * MS,
             encoders: Vec::new(),
@@ -2868,6 +3096,124 @@ mod tests {
         );
     }
 
+    /// A command buffer cut in parts is listed part by part, each part named with its number among
+    /// the parts committed: of all of them once its last part was committed, of those so far while
+    /// its last is to come; one never cut, its one part its last, is named alone, as is one with
+    /// no part (a swapchain's clear).
+    #[test]
+    fn a_part_of_a_command_buffer_cut_in_parts_is_listed_with_its_number() {
+        let flights = Flights::default();
+        let gpu = "GPU (10de:2204)";
+        let cut = Arc::new(CbParts::default());
+        let whole = Arc::new(CbParts::default());
+        let open = Arc::new(CbParts::default());
+        let flight = |cb: u64, parts: &Arc<CbParts>, last: bool, ago: u64| Flight {
+            cb: Some(cb),
+            part: Some(PartOf {
+                at: parts.committed(last),
+                parts: Arc::clone(parts),
+            }),
+            by: CommittedBy::Platform,
+            committed: LOSS - ago * MS,
+            encoders: Vec::new(),
+        };
+        flights.add(flight(0x300_0000_0010, &cut, false, 50));
+        flights.add(flight(0x300_0000_0011, &whole, true, 40));
+        flights.add(flight(0x300_0000_0012, &open, false, 30));
+        flights.add(flight(0x300_0000_0010, &cut, true, 20));
+        flights.add(Flight {
+            cb: None,
+            part: None,
+            by: CommittedBy::SwapchainRetire,
+            committed: LOSS - 10 * MS,
+            encoders: Vec::new(),
+        });
+        assert_eq!(
+            (cut.read(), whole.read(), open.read()),
+            ((2, true), (1, true), (1, false))
+        );
+        assert_eq!(
+            flights.lines(gpu, LOSS),
+            [
+                format!(
+                    "reims-vgpu: the rt platform's device on GPU (10de:2204), at its loss, had 5 \
+                     command buffers committed and not complete, the oldest committed first: the \
+                     guest's command buffer 0x30000000010 of context 3, part 1 of 2, committed at \
+                     1795560000.200000 s since 1970 (0.050000 s before the loss), with no \
+                     encoders; the guest's command buffer 0x30000000011 of context 3, committed \
+                     at 1795560000.210000 s since 1970 (0.040000 s before the loss), with no \
+                     encoders; the guest's command buffer 0x30000000012 of context 3, part 1 of \
+                     the 1 committed so far, committed at 1795560000.220000 s since 1970 \
+                     (0.030000 s before the loss), with no encoders; the guest's command buffer \
+                     0x30000000010 of context 3, part 2 of 2, committed at 1795560000.230000 s \
+                     since 1970 (0.020000 s before the loss), with no encoders; \
+                     {SWAPCHAIN_RETIRE}, committed at 1795560000.240000 s since 1970 (0.010000 s \
+                     before the loss), with no encoders\n"
+                ),
+                "reims-vgpu: the oldest command buffer committed and not complete at the loss of \
+                 the rt platform's device on GPU (10de:2204), the guest's command buffer \
+                 0x30000000010 of context 3, part 1 of 2: no render passes; the heaps its \
+                 encoders declare (useHeap:): none; the buffers they declare (useResource:): \
+                 none; the textures they declare (useResource:): none; the buffers they bind: \
+                 none\n"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    /// rt's record of the last command buffers gives a line each, in rt's order: the command
+    /// buffer by the guest's id that tags it, with its context, or as the host's own where its tag
+    /// is 0; its commit's age as rt read the record; whether it retired; how many pipeline states
+    /// its encoders set; and the first and the last of those states, each by the guest's id that
+    /// tags it, with its context, or as the host's own. One that set no state lists none, and an
+    /// empty record gives no line. The report is constructed: no fault is made.
+    #[test]
+    fn rt_s_record_of_the_last_command_buffers_names_them_by_the_guest_s_ids() {
+        let head = "reims-vgpu: the rt platform's device on GPU (10de:2204) faulted: ";
+        assert_eq!(recent_lines(head, Vec::new()), Vec::<String>::new());
+        let at = 5_000 * MS;
+        let guest = Recent {
+            queue: 1,
+            tag: 0x300_0000_0010,
+            committed: at - 40 * MS,
+            retired: true,
+            binds: 5,
+            first: vec![
+                rt::BoundState::Render(0x300_0000_0050),
+                rt::BoundState::Compute(0x300_0000_0051),
+                rt::BoundState::Render(0),
+                rt::BoundState::Render(0x300_0000_0050),
+            ],
+            last: vec![rt::BoundState::Compute(0x400_0000_0052)],
+            at,
+        };
+        let host = Recent {
+            queue: 2,
+            tag: 0,
+            committed: at - 2 * MS,
+            retired: false,
+            binds: 0,
+            first: Vec::new(),
+            last: Vec::new(),
+            at,
+        };
+        assert_eq!(
+            recent_lines(head, [guest, host]),
+            [
+                "reims-vgpu: the rt platform's device on GPU (10de:2204) faulted: rt's record of \
+                 queue 1: the guest's command buffer 0x30000000010 of context 3, committed \
+                 0.040000 s before rt read the record, retired, 5 pipeline states set; the \
+                 first: render pipeline state 0x30000000050 of context 3, compute pipeline state \
+                 0x30000000051 of context 3, a render pipeline state no guest id tags (the \
+                 host's own), render pipeline state 0x30000000050 of context 3; the last after \
+                 them: compute pipeline state 0x40000000052 of context 4\n",
+                "reims-vgpu: the rt platform's device on GPU (10de:2204) faulted: rt's record of \
+                 queue 2: a command buffer no guest id tags (the host's own), committed 0.002000 \
+                 s before rt read the record, not retired, 0 pipeline states set\n",
+            ]
+        );
+    }
+
     /// The in-flight lines list the first [`FLIGHTS_LISTED`] command buffers, a command buffer's
     /// first [`KINDS_LISTED`] runs of encoders of one kind, the oldest's first [`PASSES_LISTED`]
     /// passes and, of each of its lists, the first [`IDS_KEPT`] ids, and count the rest.
@@ -2885,6 +3231,7 @@ mod tests {
         encoders[0].bound_buffers = ids(&many);
         flights.add(Flight {
             cb: Some(0x100_0000_0001),
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 50 * MS,
             encoders,
@@ -2892,6 +3239,7 @@ mod tests {
         for at in 0..FLIGHTS_LISTED as u64 + 1 {
             flights.add(Flight {
                 cb: Some(0x100_0000_0002 + at),
+                part: None,
                 by: CommittedBy::Platform,
                 committed: LOSS - 40 * MS,
                 encoders: Vec::new(),
@@ -2966,12 +3314,14 @@ mod tests {
         cursor.bound_buffers.add(0);
         let frame = flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 20 * MS,
             encoders: vec![render(), scanout.clone(), scanout, cursor],
         });
         flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::SwapchainRetire,
             committed: LOSS - 10 * MS,
             encoders: vec![render()],
@@ -2982,12 +3332,14 @@ mod tests {
         };
         flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 5 * MS,
             encoders: vec![blit(presented)],
         });
         flights.add(Flight {
             cb: Some(0x500_0000_0010),
+            part: None,
             by: CommittedBy::Platform,
             committed: LOSS - 4 * MS,
             encoders: vec![
@@ -3068,6 +3420,7 @@ mod tests {
         let add = |by| {
             flights.add(Flight {
                 cb: None,
+                part: None,
                 by,
                 committed: LOSS,
                 encoders: Vec::new(),
@@ -3108,6 +3461,7 @@ mod tests {
         let add = || {
             flights.add(Flight {
                 cb: Some(0x500_0000_0009),
+                part: None,
                 by: CommittedBy::Platform,
                 committed: LOSS,
                 encoders: Vec::new(),
@@ -3222,6 +3576,7 @@ mod tests {
         let add = |by| {
             flights.add(Flight {
                 cb: Some(0x500_0000_0009),
+                part: None,
                 by,
                 committed: LOSS,
                 encoders: Vec::new(),
@@ -3400,6 +3755,7 @@ mod tests {
             instructions: Vec::new(),
             vendor: Vec::new(),
             places: Vec::new(),
+            recent: Vec::new(),
         };
         let lines = watch.lines("GPU (10de:2204)", Some(&fault), LOSS);
         let named = MappedBlock {
@@ -3434,5 +3790,74 @@ mod tests {
                  a window's swapchain reported the loss)\n"
             ]
         );
+    }
+
+    /// Where rt read no report of the fault, the line that says so is followed by rt's record of
+    /// the last command buffers as the watch reads it from the device, read once as the lines
+    /// are written, a line each as the report's record gives them; an empty record gives none.
+    /// The record is constructed: no fault is made.
+    #[test]
+    fn a_loss_with_no_fault_report_names_rt_s_record_read_from_the_device() {
+        let at = 7_000 * MS;
+        let record = vec![
+            Recent {
+                queue: 1,
+                tag: 0x200_0000_0031,
+                committed: at - 25 * MS,
+                retired: false,
+                binds: 2,
+                first: vec![
+                    rt::BoundState::Compute(0x200_0000_0041),
+                    rt::BoundState::Render(0x200_0000_0042),
+                ],
+                last: Vec::new(),
+                at,
+            },
+            Recent {
+                queue: 3,
+                tag: 0,
+                committed: at - 3 * MS,
+                retired: true,
+                binds: 0,
+                first: Vec::new(),
+                last: Vec::new(),
+                at,
+            },
+        ];
+        let reads = Arc::new(AtomicU32::new(0));
+        let (read, kept) = (Arc::clone(&reads), record.clone());
+        let recent = move || {
+            read.fetch_add(1, Ordering::Relaxed);
+            kept.clone()
+        };
+        let watch = FaultWatch::new(Arc::default(), KnownBlocks::default(), recent);
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "read before the loss's lines"
+        );
+        let lines = watch.lines("GPU (1002:744c)", None, LOSS);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let head = "reims-vgpu: the rt platform's device on GPU (1002:744c) faulted: ";
+        assert_eq!(lines[1..], recent_lines(head, record)[..]);
+        assert_eq!(
+            lines,
+            [
+                "reims-vgpu: the rt platform's device on GPU (1002:744c) faulted: rt read no \
+                 report of the fault (the device has no VK_EXT_device_fault, the read failed, or \
+                 a window's swapchain reported the loss)\n",
+                "reims-vgpu: the rt platform's device on GPU (1002:744c) faulted: rt's record of \
+                 queue 1: the guest's command buffer 0x20000000031 of context 2, committed \
+                 0.025000 s before rt read the record, not retired, 2 pipeline states set; the \
+                 first: compute pipeline state 0x20000000041 of context 2, render pipeline state \
+                 0x20000000042 of context 2\n",
+                "reims-vgpu: the rt platform's device on GPU (1002:744c) faulted: rt's record of \
+                 queue 3: a command buffer no guest id tags (the host's own), committed 0.003000 \
+                 s before rt read the record, retired, 0 pipeline states set\n",
+            ]
+        );
+        // An empty record: the one line.
+        let empty = FaultWatch::new(Arc::default(), KnownBlocks::default(), Vec::new);
+        assert_eq!(empty.lines("GPU (1002:744c)", None, LOSS), lines[..1]);
     }
 }

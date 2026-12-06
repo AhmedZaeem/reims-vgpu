@@ -6,9 +6,12 @@
 //! which is committed without metal2vulkan's git `source` lines and which every build of the
 //! library writes them back into. The build script reads it again where the checkout's HEAD or
 //! index moves, or reims-ctl's sources change. A diagnostic: nothing decides on it.
+//!
+//! It asks git through `build_version.rs`, the build's version, which the build script includes
+//! beside it.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::build_version::git;
+use std::path::Path;
 
 /// The stamp of a tree whose `git rev-parse HEAD` answered `head` and whose status
 /// ([`STATUS`]) answered `status`, each `None` where git failed (the module doc).
@@ -34,19 +37,6 @@ pub const STATUS: [&str; 7] = [
     ":(exclude)Cargo.lock",
 ];
 
-/// What `git -C <dir> <args>` writes on its stdout, where it runs and succeeds.
-pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// The stamp of the tree at `root`, read from git.
 pub fn read(root: &Path) -> String {
     let head = git(root, &["rev-parse", "HEAD"]);
@@ -54,29 +44,10 @@ pub fn read(root: &Path) -> String {
     stamp(head.as_deref(), status.as_deref())
 }
 
-/// The files of the checkout at `root` whose change moves HEAD or the index: its HEAD and index,
-/// the branch's ref HEAD names, and the packed refs, those that exist (Cargo runs a build script
-/// again at every build for a path that does not).
-pub fn git_files(root: &Path) -> Vec<PathBuf> {
-    let dir = |args: &[&str]| git(root, args).map(|d| PathBuf::from(d.trim()));
-    let mut files = Vec::new();
-    if let Some(own) = dir(&["rev-parse", "--absolute-git-dir"]) {
-        files.push(own.join("HEAD"));
-        files.push(own.join("index"));
-    }
-    if let Some(common) = dir(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        if let Some(branch) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
-            files.push(common.join(branch.trim()));
-        }
-        files.push(common.join("packed-refs"));
-    }
-    files.retain(|f| f.exists());
-    files
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_version::git_files;
 
     const HEAD: &str = "41f0bba449c1e1f1b2e5d3c4a5b6c7d8e9f00112";
 

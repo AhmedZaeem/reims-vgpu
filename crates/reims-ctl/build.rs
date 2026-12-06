@@ -12,7 +12,8 @@
 //!   `CFLAGS`, and linked with the `LDFLAGS` by the toolchain's own lld (rust-lld, as GNU's
 //!   `ld.lld`), so the build needs clang and no lld of the host's. Where clang can't build it,
 //!   reims-ctl carries no module, says so as it builds, and refuses to start an arm64 VM;
-//! - reims-ctl's build stamp, the commit its checkout is at (`src/build_stamp.rs`).
+//! - reims-ctl's build stamp, the commit its checkout is at (`src/build_stamp.rs`), and its
+//!   version, that commit's (`src/build_version.rs`).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ use std::process::Command;
 
 #[path = "src/build_stamp.rs"]
 mod build_stamp;
+#[path = "src/build_version.rs"]
+mod build_version;
 
 fn main() {
     stamp();
@@ -254,8 +257,10 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
 }
 
 /// Stamps reims-ctl with the commit its checkout is at (`src/build_stamp.rs`), as
-/// `REIMS_CTL_STAMP`, read again where the checkout's HEAD or index moves or reims-ctl's sources
-/// change.
+/// `REIMS_CTL_STAMP`, and with its version (`src/build_version.rs`), as `REIMS_CTL_VERSION`, read
+/// again where the
+/// checkout's HEAD or index moves, reims-ctl's sources change or the build is given another
+/// version. A given version that is not one stops the build.
 fn stamp() {
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let root = crate_dir.join("../..");
@@ -263,7 +268,10 @@ fn stamp() {
         "cargo::rustc-env=REIMS_CTL_STAMP={}",
         build_stamp::read(&root)
     );
-    for file in build_stamp::git_files(&root) {
+    let version = build_version::read_version(&root).unwrap_or_else(|e| panic!("{e}"));
+    println!("cargo::rustc-env=REIMS_CTL_VERSION={version}");
+    println!("cargo::rerun-if-env-changed={}", build_version::VERSION_VAR);
+    for file in build_version::git_files(&root) {
         println!("cargo::rerun-if-changed={}", file.display());
     }
     for source in ["src", "Cargo.toml", "build.rs"] {

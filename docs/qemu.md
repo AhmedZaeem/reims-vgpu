@@ -199,6 +199,8 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | WHPX with kernel-irqchip=off keeps the TPR an emulated instruction writes (a read-modify-write of the xAPIC's TPR, an x2APIC WRMSR): `whpx_set_registers` takes the APIC's TPR as CR8's only where it writes CR8, so `whpx_vcpu_pre_run` writes the new TPR to CR8, where the next exit put CR8's old TPR back into the APIC and undid the guest's write (measured with a guest of our own on a Windows host: 0x00 read back for 0x50 written, 3 of 3) | `79d47edf` |
 | configuring QEMU on a Windows host without Developer Mode or an administrator's rights copies the install tree's entries into `qemu-bundle` where `os.symlink` is refused (WinError 1314), where `scripts/symlink-install-tree.py` stopped the configure step; an entry built after it is left out of the bundle, which only a run from the build tree reads (`ninja install`, which `scripts/install-ctl.sh` runs, installs from the build); `tests/symlink-install-tree` runs the script with `os.symlink` refused | `82840252`, `d20c59a1` |
 | on Windows, a memory backend's `prealloc` touches the guest's pages in up to `prealloc-threads` threads, at most 64, each taking a contiguous share of the pages (`util/oslib-win32.c`), where it touched them on one thread; each touch still writes a zero to the page's first byte, as before, and an asynchronous prealloc is still done before the call returns | `c352e26f` |
+| qemu-vdagent carries PNG and TIFF images (`QEMU_CLIPBOARD_TYPE_PNG`, `QEMU_CLIPBOARD_TYPE_TIFF`, VD_AGENT_CLIPBOARD_IMAGE_PNG/TIFF) in a buffer of up to 64 MiB, where it carried text in 1 MiB; and resets the clipboard serial only while its peer is not yet registered, as spice-vdagentd announces its capabilities twice, and the reset at the second closed the port, which the macOS agent never reopens, so its clipboard stayed dead | `10b1bdf7` |
+| on Windows, `-object win32-clipboard`, a clipboard peer that bridges QEMU's clipboard to the Windows clipboard with no display front end (`-display none`, as reims-ctl runs QEMU): text as CF_UNICODETEXT, images to the guest as PNG from the Windows "PNG" format or CF_DIB, and from the guest as both, converted with the Windows Imaging Component (`ui/win32-clipboard.c`) | `44ac7aec` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -1061,11 +1063,16 @@ directory (qcow2 for a new disk), on QEMU's defaults (`cache=writeback`,
 `aio=threads`) but for a qcow2 image's L2 cache, which may grow to 32 MiB
 (`l2-cache-size=32M`: QEMU's own limit on Linux, and 8 MiB on Windows,
 which maps 64 GiB of a disk of 64 KiB clusters, half a new disk; QEMU
-keeps it to what the image's size needs). It is on AHCI unless the VM's
-settings choose NVMe or virtio, each of which adds `discard=unmap`, virtio
-with an iothread of its own. On AHCI
-the guest's flush (FLUSH CACHE EXT) is not queued: an x86-64 macOS 26.7.2
-guest started no other disk command while one ran, over 1,069 to 1,368
+keeps it to what the image's size needs). It is on NVMe for a VM
+reims-ctl makes. A VM whose settings name no controller, as those of a VM
+made before NVMe was the default do, has it on AHCI until a start with no
+installer attached moves it to NVMe and names NVMe in the settings; settings
+that name another controller keep it ("x86-64 macOS guests: the disk on
+NVMe"). AHCI and NVMe drop the TRIMs the guest sends (QEMU's
+default `discard=ignore`); virtio passes them to the image (`discard=unmap`)
+and has an iothread of its own. On AHCI the guest's flush (FLUSH CACHE
+EXT) is not queued: an x86-64 macOS 26.7.2 guest started no other disk
+command while one ran, over 1,069 to 1,368
 flushes a boot. On NVMe it went on reading and writing during its flushes
 (4,870 to 17,485 commands a boot).
 
@@ -1105,7 +1112,8 @@ same jobs:
   no longer hit the host's page cache, so more of them met the SSD's slow
   reads: 29 and 16 of the guest's reads took over 500 ms in a boot, against
   0 or 1 on the defaults.
-- NVMe: 4 waits (2.51 s) and 7 (7.72 s). The guest's TRIMs reach btrfs as
+- NVMe, with `discard=unmap` on its drive as reims-ctl gave it then:
+  4 waits (2.51 s) and 7 (7.72 s). The guest's TRIMs reach btrfs as
   punched holes, one of which waited 831 ms for the image's inode lock.
 
 What NVMe does gain is the boot: the guest answered SSH 9 to 10 s after
@@ -1368,6 +1376,35 @@ that host link there; no host here lacks them.
 install.ps1's winget and hypervisor-platform steps ran only as dry runs
 (`-DryRun`, with `REIMS_INSTALL_PRETEND_MISSING` naming each step's check as
 failed): no clean PC has run them.
+
+### Windows hosts: the guest's disk
+
+On a Windows host every drive takes QEMU's thread pool (`aio=threads`, the
+`file` driver's default) with the host's cache kept, as on Linux and macOS:
+no drive names an AIO. The fork's pool runs each request as one blocking
+`ReadFile` or `WriteFile` on a thread of the pool, a request of many
+segments (an NVMe transfer's 4 KiB pages) gathered into one call through a
+buffer of the thread's own (`block/file-win32.c`), and retries a call
+Windows refuses for want of a resource for up to 10 s.
+
+QEMU's native AIO (`aio=native`, `block/win32-aio.c`, overlapped requests
+completed through an I/O completion port on the event loop) was measured
+against that pool with the guest's disk on NVMe: an x86-64 macOS 26 guest on
+a Windows 11 26H2 host (Intel UHD 630), two rounds of each, arms alternated.
+
+| measure | thread pool | native AIO |
+|---|---|---|
+| sequential write, MB/s | 535.5 | 547.8 (+2.3%) |
+| sequential read, MB/s | 2848.2 | 1443.6 (-49.3%) |
+| random 4 KiB read, queue depth 1, IOPS | 4032 | 3996 (-0.9%) |
+| random 4 KiB read, queue depth 32, IOPS | 6913.5 | 6028 (-12.8%) |
+| random 4 KiB write, queue depth 1, IOPS | 4994 | 4259 (-14.7%) |
+| random 4 KiB write, queue depth 32, IOPS | 4325.5 | 4465 (+3.2%) |
+
+App launches were within each other's spread (5.83 s against 6.05 s). An
+earlier measurement on SATA, against QEMU's synchronous pool before the
+fork's, had native AIO ahead; against the fork's pool on SATA it is not
+measured.
 
 ### Windows hosts: guest RAM in a section
 
@@ -1829,10 +1866,14 @@ RTX 5080 Laptop GPU host).
 ### x86-64 macOS guests: USB passthrough
 
 reims-ctl gives a q35 VM the host's USB devices with QEMU's `usb-host`, on
-the same controller, which has seven ports:
+`qemu-xhci` controllers of seven ports each. The first, at slot 5, holds the
+keyboard, the tablet and the first four devices. A VM given no device has
+that controller alone, and one given any has more from its start ("More
+controllers", below):
 
 ```sh
 -device qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7 \
+-device qemu-xhci,id=xhci1,addr=0x9,conditional-intr-mapping=on,p2=7,p3=7 \
 -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
 -device usb-host,id=usb-1050-0407,bus=xhci.0,vendorid=0x1050,productid=0x0407
 ```
@@ -1842,15 +1883,19 @@ hw/usb/host-libusb.c):
 - The controller has `max(p2, p3)` ports for devices, each a USB 2 and a
   USB 3 port where both counts reach it, and shows the guest `p2 + p3`
   ports, USB 3 ones first. macOS numbers at most 15 ports on a controller,
-  so 7 and 7 is the most with every port taking either speed.
+  and each controller has 15 numbers of its own (**cited**: Dortania's
+  OpenCore post-install guide, "USB mapping", for macOS 10.11 and later;
+  OpenCore's `XhciPortLimit`, which lifted it, is to be off on macOS 11.3
+  and later). So 7 and 7 is the most with every port taking either speed.
 - A USB device takes the first free port, and a port freed goes to the back
   of the free ones, so with fewer USB 2 ports than USB 3 ones a device
   attached and detached again can come to a port of one speed alone.
 - A device that takes the last free port gets a full-speed `usb-hub`
   chained there first, which a high-speed device does not attach to
   ("speed mismatch"). With the keyboard and the tablet, four devices leave
-  one port free, so reims-ctl gives a VM four at most. QEMU's default of
-  four ports would leave room for one.
+  one port free, so reims-ctl puts four on the first controller, and six,
+  which also leave one free, on each other. QEMU's default of four ports
+  would leave room for one.
 - `usb-host` takes a port as it is created, whether its device is plugged
   in or not. Every 2 s QEMU opens the match of each `usb-host` device
   without one, by `vendorid` and `productid`, and by `hostbus` and
@@ -1869,6 +1914,103 @@ hw/usb/host-libusb.c):
   whether or not the host's desktop has mounted it by then: write nothing to
   such a device on the host in those seconds, and take it back from the VM
   (`reims-ctl usb VM --remove DEVICE`) before using it on the host.
+
+More controllers, read from reims-ctl's code (usb.rs, `controllers`,
+`start_buses`, `devices_max` and `apply`; qemu.rs, the q35 command):
+- A VM given n devices, n at least 1, starts with 1 + ceil(n / 6)
+  controllers, the fewest that hold its devices with four ports to spare.
+  The further ones are `xhci1` to `xhci16`, at slots 9 and 12 to 26
+  (0x9, 0xc to 0x1a), each with seven ports like the first. The first four
+  devices stay on the first controller, at the ports they had there, and
+  each next six go on the next controller, in the VM's settings' order.
+- A device given while the VM runs (`reims-ctl usb VM --add DEVICE`) goes on
+  the first controller with a port free, which QMP's `qom-list` of
+  `/machine/peripheral` and each `usb-host` device's `parent_bus` tell.
+  With none free, reims-ctl keeps it in the VM's settings and says it joins
+  the guest at the next start, which starts with controllers enough for it
+  and four ports free again.
+- An x86-64 VM takes 96 devices at most: 17 controllers hold 4 + 16 x 6 =
+  100, less the four a start leaves free. An arm64 VM takes four ("arm64
+  guests: USB passthrough"). `reims-ctl usb --help`, its refusal and the
+  interface's USB view say each machine's most.
+- The slots come from q35's address list in qemu.rs, where a device the
+  command has is at the same slot under every setting: 0 the host bridge, 1
+  the root port, 2 AHCI, 3 the network card, 4 the GPU (`reims-graphics-pci`
+  or `vmware-svga`), 5 the first controller, 6 virtio-blk, 7 and 8 the
+  sound devices, 10 the disk's NVMe controller, 11 OpenCore's NVMe
+  controller (a VM with no installer or host disk, whose disk is on NVMe,
+  has no AHCI, and its OpenCore image is there), 27 HDA. Slots 28 to 31 are
+  ICH9's (its root ports, the USB controllers `-usb` would add at 29, its
+  bridge, and LPC at 31). A host disk takes an AHCI port, not a slot.
+  qemu.rs's test `more_usb_controllers_take_free_slots_and_six_devices_each`
+  reads the slot of every PCI device the command gives the machine, with
+  and without AHCI, and fails on a slot two devices take.
+
+**Measured** on a Linux host (kernel 7.3.3) with an RTX 2080, booting
+macOS 11.7.11 (20G1443) and 26.7.2 (25G332) guests on
+`reims-graphics-pci`, each given a second controller by hand (`xhci1` at
+slot 9, as above) and a high-speed Bluetooth adapter on it (0e8d:7902):
+- `ioreg` lists two AppleUSBXHCIPCI controllers, at 0:5:0 and 0:9:0, each
+  with 7 USB 3 and 7 USB 2 ports. The first byte of a device's locationID is
+  its controller's slot: the keyboard and the tablet at 0x05800000 and
+  0x05900000, the adapter at 0x09800000.
+- The adapter ran at 480 Mb/s. On 11.7.11, AppleUserHIDEventDriver drove
+  the keyboard and the tablet on the first controller as before.
+- Taken back over QMP (`device_del`), the adapter left the guest's USB tree
+  within 2 s and the host's driver took it again; given again
+  (`device_add` on `xhci1.0`), it came back within 2 s at 0x09900000,
+  QEMU's port 2 there. QEMU exited with status 0, and the host's driver had
+  the adapter again.
+
+**Measured** on a Linux host, realizing paused (`-S`) the command
+reims-ctl built for x86-64 VMs before a VM with no AHCI had OpenCore's NVMe
+controller at slot 11, when the further controllers took slots 9 and 11 to
+26 and a VM took 102 devices, on `vmware-svga` with audio and a network
+card, given 0, 1, 4, 5, 10, 11 and 102 devices on NVMe, 102 on virtio-blk
+and 5 on SATA (IDs no host device has, so no device opened), and reading
+`query-pci` and `info usb` over QMP:
+- The controllers were 1, 2, 2, 2, 3, 3 and 18, at slot 5 and then 9, 11,
+  12 and on to 26 (0x1a). No other device took slots 9 or 11 to 26: the
+  rest sat at 0 to 4, 6 (virtio-blk), 7 and 8 (sound), 10 (NVMe), 27 (HDA)
+  and 31 (ICH9's LPC, SATA and SMBus functions).
+- Each device was on its controller as above, no `usb-hub` anywhere, and
+  each start had at least four ports free (102 devices: four on the last
+  controller, `xhci17`).
+- Each controller has one BAR, BAR0, of 16 KiB, which `hw/usb/hcd-xhci-pci.c`
+  registers as 64-bit memory and which holds its MSI-X table and PBA; none
+  has an I/O BAR. 18 controllers take 288 KiB of the guest's MMIO space.
+
+**Measured** on a Linux host, realizing paused (`-S`) the command this
+reims-ctl builds for x86-64 VMs on `vmware-svga` with audio and a network
+card, given 0, 1, 4, 5, 7, 10, 11 and 96 devices on NVMe with no installer
+or host disk (so no AHCI, and OpenCore's image on NVMe), and 96 on
+virtio-blk and 96 on SATA, and reading `query-pci` and `info usb` over QMP:
+- The controllers were 1, 2, 2, 2, 3, 3, 3 and 17, at slot 5 and then 9,
+  12 and on to 26 (0x1a). On NVMe the two NVMe controllers sat at 10 and
+  11, with no AHCI; on virtio-blk and SATA, AHCI sat at 2, and virtio-blk
+  at 6. The rest sat at 0, 1, 3, 4, 7 and 8 (sound), 27 (HDA) and 31
+  (ICH9's LPC and SMBus functions), and no slot held two devices.
+- Each device was on its controller as above, no `usb-hub` anywhere, and
+  each start had at least four ports free (96 devices: two on the last
+  controller, `xhci16`, which had four free).
+- Each controller's one BAR was 16 KiB, as above: 17 controllers take
+  272 KiB of the guest's MMIO space.
+
+**Measured** on a Linux host (kernel 7.3.3) with a Radeon 780M, booting
+macOS 11.7.11 (20G1443) and 26.7.2 (25G332) guests on
+`reims-graphics-pci`, each given the same Bluetooth adapter with
+`reims-ctl usb VM --add 0e8d:7902` and started with `reims-ctl start`,
+so that the command had `xhci1` at slot 9 with nothing on it:
+- `ioreg` lists two AppleUSBXHCIPCI controllers, at 0:5:0 and 0:9:0, each
+  with 7 USB 3 and 7 USB 2 ports, and nothing under the second. The
+  keyboard and the tablet stay at 0x05800000 and 0x05900000, and the
+  adapter is at 0x05a00000, the first controller's third port, at 480 Mb/s.
+- `reims-ctl usb VM --remove` took the adapter from the guest within 2 s,
+  and the host's driver (`btusb`) took it again; `--add` while the VM ran
+  gave it back within 2 s on the first controller, at 0x05b00000.
+- `reims-ctl stop` shut each guest down at the keys (QEMU's
+  `qemu_system_shutdown_request reason=6`), and `btusb` had the adapter
+  again.
 
 **Measured** on a CachyOS host (kernel 7.3.1) with a macOS 26.7.2 (25G332)
 guest on reims-graphics-pci, given a USB stick the host's kernel makes
@@ -1975,8 +2117,11 @@ drawn in its first rows):
   Metal support, its viewfinder stayed black while the camera sent 589
   frames (m3-max-31926).
 
-**Unknown**: a guest's view of a device on a USB 3 port; whether macOS
-guests before 26 drive the controller with 14 ports as with 8.
+**Unknown**: a guest's view of a device on a USB 3 port, on any
+controller; whether macOS 12 to 15 guests drive a controller with 14 ports
+as 11.7.11 and 26.7.2 do (above); a guest's boot with more than two
+controllers or more than one device passed through, of which the paused
+realize above checks QEMU's side alone.
 
 ### x86-64 macOS guests: sleep
 
@@ -2570,18 +2715,59 @@ status port about 33,000 times a second until its timeout.
 
 ### x86-64 macOS guests: the disk on NVMe
 
-A VM whose settings choose NVMe has its system disk on QEMU's `nvme`
-device of its own at slot 10, with `discard=unmap` on its drive; a VM on
-SATA has it on ICH9's AHCI controller (`crates/reims-ctl/src/qemu.rs`):
+A VM reims-ctl makes has its system disk on QEMU's `nvme` device of its
+own at slot 10, on SATA's drive options (`crates/reims-ctl/src/create.rs`,
+`crates/reims-ctl/src/qemu.rs`). A VM whose settings choose SATA
+(`disk_controller = "ahci"`) has it on ICH9's AHCI controller. So does a VM
+whose settings name no controller, as those of a VM made before NVMe was the
+default do, while an installer is attached; its first start without one
+moves the disk to NVMe and saves `disk_controller = "nvme"` in its settings
+before QEMU starts, once, telling so in one line of the start's output
+(`crates/reims-ctl/src/runtime.rs`, `prepare`). An installer keeps it on
+SATA because an install in progress, and OpenCore's saved boot entry, find
+the disk by its SATA path. `reims-ctl command` shows the command such a start
+runs, with the disk on NVMe. An older reims-ctl that saves the settings drops
+`disk_controller = "ahci"`, which it took for the default, so after such a
+save a VM set to SATA moves at its next start. The move frees AHCI port 3: of
+three host disks the VM is given (`crates/reims-ctl/src/disks.rs`), the
+third goes from port 5 to port 3. On NVMe the disk's drive and device are:
 
 ```sh
--drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap \
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M \
 -device nvme,drive=disk,serial=reims-ctl,addr=0xa
 ```
 
 macOS's IONVMeFamily drives it in Recovery and once installed. Disk Utility
 names the disk `QEMU NVMe Ctrl Media` there, and `QEMU HARDDISK Media` on
 AHCI.
+
+**Measured** on 2026-12-05, with reims-ctl, the guest set and the option ROM
+of the move's change, each boot from a qcow2 overlay of a kept disk:
+- On a Linux host, the library on a Radeon 780M (RADV): six VMs whose
+  settings a reims-ctl of 2026-11-07 wrote, with no `disk_controller`,
+  running macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 15.8.2 and 26.7.2.
+  `reims-ctl command` showed each with its disk on NVMe. At each one's first
+  start the start printed the move's line and the settings then named
+  `nvme`; the guest's boot volume was on `QEMU NVMe Ctrl` (PCI-Express), and
+  the guest answered SSH 11 to 16 s, and ran its Dock 14 to 18 s, after
+  `reims-ctl start` returned. The second start printed no line and booted
+  from NVMe again. The 26.7.2 VM with its offline installer attached kept
+  its disk on SATA (`QEMU HARDDISK`) and started its installed macOS; the
+  15.8.2 VM set to `ahci` stayed on SATA. None of the 14 boots logged a
+  `reims-vgpu: fatal` line.
+- On a Windows host, under WHPX with the library on a UHD 630: VMs on an
+  overlay of an installed macOS 26.7.2 disk, made by `reims-ctl create
+  --disk` with the `disk_controller` line then taken out of their settings.
+  The first start moved the disk to NVMe, printing the line, and the guest
+  answered SSH 32 s and ran its Dock 38 s after the start returned, its boot
+  volume on `QEMU NVMe Ctrl`; the second start printed nothing and booted
+  from NVMe again. With Recovery 26's image attached and the firmware
+  variables of the VM the disk was installed in, the disk stayed on SATA and
+  the guest started its installed macOS; set to `ahci`, it stayed on SATA.
+  No boot logged a `reims-vgpu: fatal` line.
+- `reims-ctl command` of the commit before the move and of the move's commit
+  give the same QEMU command for settings that name no controller with an
+  installer attached, and for settings that name `ahci`.
 
 **Measured** on 2026-11-12, with the guest set and option ROM of
 `a379a5a45`, each guest given 6 GiB:
@@ -2601,6 +2787,7 @@ AHCI.
   after QEMU started and presented their desktops, with `disk0` on
   `QEMU NVMe Ctrl` (job m3-max-20061, an RTX 3090;
   not timing runs).
+- Each of those NVMe boots had `discard=unmap` on the drive.
 
 On 2026-10-27 a new macOS 26 VM on NVMe booted Recovery slowly and listed
 no disk, and NVMe was not the cause. Two video drivers of that day's guest
@@ -2613,11 +2800,13 @@ set of its next commit, `8a8a852`, which bounds only those two waits,
 reached the menu in 40 s and listed the NVMe disk in Disk Utility (job
 20143). No boot with that set was watched past 13 minutes, so whether its
 Recovery came up at last, and without the disk, as reported, was not seen.
+reims-ctl made new VMs on SATA from that report until NVMe became the
+default again, with its drive without `discard=unmap` (below).
 
 **Measured** on 2026-11-12, six cold boots of macOS 26.7.2 (25G332) on
 the Lexar NM620's host (above), three with the disk on NVMe and three on AHCI, in
 turn, each from a reflink clone of the same disk, with reims-ctl's two disk
-lines above, on the Radeon 780M and 8 GiB of guest RAM (jobs m3-max-21073,
+lines of then (NVMe's with `discard=unmap`), on the Radeon 780M and 8 GiB of guest RAM (jobs m3-max-21073,
 21194, 21195 and 21196; the host's disk as in "Linux hosts: the guest's
 disk"):
 - The guest booted sooner on NVMe. It answered SSH 9.9 s after QEMU
@@ -2637,16 +2826,51 @@ disk"):
   and 0.83 to 0.87 s on AHCI. The first GiB of a `tar` of
   `/System/Library/Frameworks` took 7.4 to 8.5 s on either.
 
-**Unknown**: whether NVMe without `discard=unmap` waits as it does with it
-there, and how NVMe and AHCI compare on a host whose SSD shows no waits
+**Measured** on 2026-12-05, on the same host, SSD and guest, with
+reims-ctl and QEMU of `8bd7dbf2d`, six cold boots in two rounds of three
+arms in turn, each from a reflink clone of one disk, kept until the last
+boot ended (job m3-max-89317): AHCI; NVMe with `discard=unmap`; and NVMe
+without it, as reims-ctl gives it now. Waits as above, of 300 ms or more;
+each figure is per boot, the two rounds in order:
+- In the first 150 s, NVMe with `discard=unmap` had 3 waits (7.21 s in
+  all, the longest 3.79 s) and 5 (6.09 s, the longest 1.77 s). AHCI had
+  none. NVMe without discard had none and one of 0.63 s, while the host's
+  SSD carried out 2.5 GiB of discards: that drive sends none, and the
+  previous boot's guest had just deleted 4 GiB with `discard=unmap`.
+- A 4 GiB file written and synced, deleted and synced, and 60 s idle,
+  while a 4 KiB write with an `fsync` every 100 ms timed the guest's disk:
+  the longest of those writes took 481 and 359 ms on AHCI, 965 and 927 ms
+  on NVMe with `discard=unmap`, and 207 and 64 ms on NVMe without it. QEMU's
+  main loop, timed by a QMP query every 100 ms, answered within 28 ms
+  throughout on AHCI and within 202 ms on NVMe without discard; with
+  `discard=unmap` it once took 857 ms.
+- In the guest, on a 10 GiB file with caching off (seq: 1 MiB at queue
+  depth 8; random: 4 KiB for 10 s at depth 1 and 32), the two rounds'
+  means were, on AHCI and on NVMe without discard: sequential writes
+  2,211 and 2,385 MB/s, reads 2,656 and 2,902 MB/s; random reads 3,890 and
+  6,460 IOPS at depth 1, 16,834 and 49,376 at 32; random writes 7,456 and
+  27,504 IOPS at depth 1, 9,424 and 27,465 at 32. Font Book's first
+  launch took 3.13 and 2.59 s, and its next two 2.85 and 2.40 s. With
+  `discard=unmap`, sequential writes took 1,355 MB/s.
+
+Without `discard=unmap` the image keeps the space the guest frees, as on
+AHCI. **Measured** on 2026-11-12 on a host whose home is btrfs as this
+one's, from reflink clones of a macOS 26.7.2 disk on NVMe (jobs
+m3-max-21375 and 21412): a 4 GiB file written, synced and deleted came
+back to the host within 60 s with `discard=unmap`, and not at all without
+it. Without it the guest's next writes reuse that space: a second 4 GiB
+file took 0.1 GiB more on the host, written over blocks the guest had
+freed and the image still held.
+
+**Unknown**: how NVMe and AHCI compare on a host whose SSD shows no waits
 (the Samsung 970 EVO Plus, above).
 
 ### x86-64 macOS guests: the disk on virtio
 
 A VM whose settings choose virtio has its system disk on QEMU's
 `virtio-blk-pci` device of its own at slot 6, the first slot no other device
-of the machine takes, with NVMe's `discard=unmap`, which the NVMe waits
-above follow, and an iothread of its own (`io0`), which runs the disk's
+of the machine takes, with `discard=unmap`, which the NVMe waits above
+followed when NVMe's drive had it, and an iothread of its own (`io0`), which runs the disk's
 requests and their completions outside QEMU's main loop. OpenCore's image
 and the installer stay on AHCI (`crates/reims-ctl/src/qemu.rs`):
 
@@ -2679,8 +2903,8 @@ installer attached OpenCore started macOS from the virtio disk.
 **Unknown**: whether macOS 11 to 15 start from a disk on virtio, whether
 macOS's Recovery and installers find a new disk there, and how virtio's disk
 waits on btrfs compare with AHCI's and NVMe's, now that the guest's TRIMs
-reach the image there too (`discard=unmap`, which the NVMe waits above
-follow) and its requests run on an iothread.
+reach the image there (`discard=unmap`, which the NVMe waits above
+followed) and its requests run on an iothread.
 
 ### x86-64 macOS guests: VMware SVGA
 
@@ -3162,6 +3386,12 @@ makes with its keyboard and tablet (hw/vmapple/vmapple.c,
 -device usb-host,id=usb-1050-0407,bus=usb-bus.0,vendorid=0x1050,productid=0x0407
 ```
 
+An arm64 VM takes four devices at most, all on that controller, where an
+x86-64 VM takes 96 on controllers reims-ctl adds: reims-ctl adds none to
+`vmapple`, as no arm64 Linux host with KVM is at hand to boot a guest with
+a second controller on. The limit is known, and lifts once a guest boots
+with one there.
+
 **Measured** 2026-11-24 on an M1 Pro under Fedora Asahi Remix 45 (Linux
 7.3.4, 16 KiB pages), with QEMU built from `development` at `5347f649f` with
 the KVM and audio branches merged (#166, #168), realizing `vmapple` paused
@@ -3390,9 +3620,9 @@ lacks the patch.
   carries the restricted flag and the `KernelExtensionManagement` rootless
   class. `amfi-map`: WindowServer maps the bundle's executable (`sudo lsof`
   on its pid), by the bundle's path or by the path RgfxGate placed it at,
-  `/System/Library/Caches/ai.aneesiqbal.reims-graphics`, which Metal maps
-  through the link, and the boot's log has no AMFI or library-validation
-  denial naming it. `page-count`: the kext's count of a surface's pages
+  `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ai.aneesiqbal.reims-graphics`,
+  which Metal maps through the link, and the boot's log has no AMFI or
+  library-validation denial naming it. `page-count`: the kext's count of a surface's pages
   (`mach_vm_region` over `kernel_map`, inside IOKit's pageable maps by
   `IOIteratePageableMaps`) did not take the guest down: after the Metal work,
   its `kern.bootsessionuuid` is the login's (each boot sets a new one;

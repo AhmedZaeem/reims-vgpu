@@ -96,7 +96,9 @@ impl Clock for WindowsClock {
         cv.wait(g);
     }
 
-    /// Sleeps until `deadline` is reached on its own clock.
+    /// Sleeps until `deadline` is reached on its own clock, through `std::thread::sleep`, which on
+    /// Windows waits on a high-resolution waitable timer of its own (std's Windows `sleep`, read at
+    /// the pinned toolchain), so a short sleep is not held to the system timer's tick.
     fn sleep_until(&self, deadline: Deadline) {
         loop {
             let d = self.remaining(deadline);
@@ -176,5 +178,15 @@ mod tests {
         assert_eq!(c.wait_until(&cv, &mut g, past), TimedOut(true));
         let past = Deadline::Wall(WallTime::from_nanos(0));
         assert_eq!(c.wait_until(&cv, &mut g, past), TimedOut(true));
+    }
+
+    /// `sleep_until` reaches future deadlines and returns promptly for past deadlines.
+    #[test]
+    fn sleep_until_reaches_deadline() {
+        let c = WindowsClock::new();
+        c.sleep_until(Deadline::Mono(MonoTime::from_nanos(0)));
+        let target = c.now_mono().saturating_add(5 * MS);
+        c.sleep_until(Deadline::Mono(target));
+        assert!(Deadline::Mono(target).reached(&c));
     }
 }

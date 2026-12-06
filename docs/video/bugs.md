@@ -251,6 +251,33 @@ Bugs in drivers, libraries and tools that our code or our checks work around.
 
 - **U38. VideoToolbox's hardware HEVC encoder on the M3 Max waits minutes to complete the frames of a session that may reorder, then fails.** A 1080p HEVC Main session with `AllowFrameReordering` true, given eight frames, waited about four minutes in `VTCompressionSessionCompleteFrames` and then failed it with −17691; an H.264 High session so made completed its eight frames at once, in decode order (**measured**, macOS 27.0.1, 2026-12-03, potluck job m3-max-85234). The arm never lets a session reorder (`reims-vgpu-video/src/videotoolbox/encoder.rs`, module doc), so no guest meets it; the measurement test leaves HEVC's reordering out.
 
+- **U39. Mesa 26.2's D3D12 VA-API driver drops a VP9 inter frame that shrinks, and answers success.**
+  `vaapi::va::vp9::tests::a_stream_whose_inter_frames_change_size_decodes_to_libvpx_frames`
+  fails at "resizing: frame 8", the stream's first shrink (352x288 to 176x144), on an Intel UHD
+  630 with Mesa 26.2.7 and libva 2.24.1 on Windows (**measured**, 2026-12-05, potluck jobs
+  m3-max-88999 and m3-max-89001). Frame 8 is never decoded: the MD5 the test reads is that of
+  frame 6's top-left 176x144, which its surface held before (**measured** against ffmpeg's
+  frames of the same stream, which match `vp9resize.md5`). **Read** in Mesa 26.2.6's source: the
+  driver remakes its decoder heap whenever a frame's size differs from the heap's
+  (`d3d12_video_dec.cpp`, `DecodeWidth != width`), so the references stay on the old heap and
+  D3D12 rejects the decode; the failed close of the decode command list is only logged and
+  asserted (`d3d12_video_decoder_flush`), so `vaEndPicture` answers success. Mesa fixed the heap
+  in 4c18636110f, which 26.3.0 carries. The same source, 26.2.6 and 26.3.1, describes each VP9
+  reference by its surface's allocated size, not its frame's coded size
+  (`d3d12_video_dec_vp9.cpp`), so a later frame predicting from a smaller frame in a larger
+  surface may still decode wrong on 26.3 (**not measured**).
+  - Ours follows VA-API: the context is made at the largest picture and only grows (`next_size`
+    in `crates/reims-vgpu-video/src/vaapi/va/vp9.rs`, kept since radeonsi decoded wrongly with a
+    context per size, [vaapi.md](vaapi.md)), each picture gives its own `frame_width` and
+    `frame_height`, and the reference slots keep their surfaces. radeonsi and iHD decode the
+    stream to libvpx's MD5s.
+  - What a guest sees: stale pictures from a VP9 stream's shrinking inter frame on, with no
+    decode error, most likely until the next key frame. Streams that keep one size decode right.
+  - No workaround: a software path chosen by driver version would key on the driver's identity,
+    and one chosen for every shrinking VP9 stream would take hardware decode where it is right.
+    The trigger is a Windows host whose Mesa is 26.3 or later: the test is run there again, which
+    also measures the reference-size reading above.
+
 ## Untested, or tested by unit tests only
 
 - **T1. HEVC.** kvazaar 2.3.2's streams cover what x265 does not write, each checked with `hevc-info` for what it holds ([vaapi.md](vaapi.md), "Testing HEVC"): tiles uniform (3x3) and explicit (4x3), tiles in slices of their own at 1080p, at 1366x766 and at 4K (4x4), WPP rows in dependent slice segments, with an open GOP's CRA and RASL pictures, cut and spliced there too, slice headers that code their own short-term sets, 8 current references, low-delay B, and field pictures (`field_seq_flag`), which ours decodes as pictures of half the frame's height. Every frame equalled kvazaar's reconstruction and ffmpeg's decode, whose MD5 of every picture kvazaar's own SEI confirmed (**measured**, 2026-10-24): on an RX 7900 XTX and a Radeon 780M, 108 of 108 `hevc-check.sh` checks each, and on an RTX 5080 Laptop GPU's NVDEC, 62 of 62.
@@ -274,6 +301,7 @@ Bugs in drivers, libraries and tools that our code or our checks work around.
 - **T16. The NVIDIA decoder.** HEVC as T1: tiles, dependent slice segments, slice headers' own short-term sets and field pictures reached NVDEC in kvazaar's streams, every frame bit-exact (**measured**, RTX 5080 Laptop GPU, driver 615.71.09, 2026-10-24), and long-term pictures, list modification and predicted short-term sets in hevc-craft's, 28 of 28 runs (driver 615.71.09, 2026-10-25). Left as T1: PCM, which no encoder here writes. In the guest, one stream of each codec and size was decoded: the guest's other paths onto NVDEC, Safari and the wallpaper's playback, were not looked at.
 - **T17. The checks' shell scripts are not run through shellcheck:** it is on none of the hosts the checks run on.
 - **T18. HEVC 4:2:2 from an arm64 guest on an NVIDIA card.** NVDEC's 4:2:2 decode has run on an RTX 5080 Laptop GPU from the host alone: the arm's VideoToolbox decoder, its sessions taken on the card's own caps, decoded our 4:2:2 streams at 8, 10 and 12 bits into `422v`, `x422` and `tv22` surfaces laid out as a pool's IOSurface, every picture byte for byte as the software decode ([devices.md](devices.md), "HEVC's range extensions on arm64 guests"). No arm64 guest has run on that card, so the guest's side of that route and its speed there are untested. It is to run when a user reports HEVC 4:2:2 on an NVIDIA 50-series host, or when an arm64 guest's disk reaches such a card for another reason.
+- **T19. NVDEC and NVENC on Windows hosts are not measured on a lab card.** On a Windows host with an NVIDIA GPU the reims-graphics device's video runs on the `nvidia` module, NVDEC and NVENC from the NVIDIA driver's `nvcuvid.dll` and `nvEncodeAPI64.dll` over `nvcuda.dll`, its pictures handed between the runtime's Vulkan device and CUDA as NT handles, where it ran on VA-API before (`graphics/video_choice.rs`). No decode, encode or hand-over of it has run on an NVIDIA card under a Windows driver here: the one Windows test host's GPU is an Intel UHD Graphics 630. What is checked is its build, clippy on the Windows target, which holds `CUVIDDECODECREATEINFO`'s Windows x64 layout (`nvdec/ffi.rs`). It is to be measured when a Windows host with an NVIDIA card is at hand, or when a user's report from one comes.
 
 ## Put off on purpose
 

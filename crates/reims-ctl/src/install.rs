@@ -12,7 +12,14 @@
 //! named a QEMU build of the same data directory ([`Install::save`]).
 //!
 //! `REIMS_CTL_QEMU` names a QEMU binary to use instead (a build tree's, such as `make qemu`'s
-//! `build/qemu/qemu-system-x86_64`); `qemu-img` is taken from beside it.
+//! `build/qemu/qemu-system-x86_64`); `qemu-img` is taken from beside it. A reims-ctl unpacked from
+//! a release archive (`.github/workflows/release.yml`), whose `bin/` is beside the archive's
+//! `qemu/`, runs that QEMU ([`packed_qemu`]); an install's reims-ctl, in cargo's bin, has none
+//! beside it.
+//!
+//! An operating system's package that installs that tree, as Reims OS's does, adds
+//! `packaged.toml` to its root, naming the command that updates the system's packages: such a
+//! reims-ctl builds no update of its own, and `update` names that command ([`packaged`]).
 
 use crate::host::Profile;
 use crate::paths;
@@ -95,12 +102,30 @@ impl Install {
         }
         Ok(())
     }
+
+    /// Saves the record of an install whose last steps `then` runs (the arm64 VMs' firmware's
+    /// download, reims-util's install), naming its commit only once they are done: first without
+    /// it, so that where a step fails `update` finds no installed commit to call current
+    /// (`update::current`) and runs the install script again, which retries the step, where a
+    /// record naming the commit would have it answer "up to date" over the reims-util the failed
+    /// step left. Then with it.
+    pub fn save_around(mut self, then: impl FnOnce() -> Result<()>) -> Result<()> {
+        let commit = std::mem::take(&mut self.commit);
+        self.save()?;
+        then()?;
+        self.commit = commit;
+        self.save()
+    }
 }
 
-/// The QEMU binary for `profile`.
+/// The QEMU binary for `profile`: `REIMS_CTL_QEMU`'s, else the release archive's this reims-ctl
+/// was unpacked from ([`packed_qemu`]), else the install's.
 pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("REIMS_CTL_QEMU") {
         return Ok(paths::native(PathBuf::from(p)));
+    }
+    if let Some(p) = packed_qemu_here(profile) {
+        return Ok(p);
     }
     let bin = paths::qemu_root()
         .join("current")
@@ -114,6 +139,68 @@ pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
         );
     }
     Ok(bin)
+}
+
+/// `binary` in the release archive the reims-ctl at `exe` was unpacked from, `qemu/bin/<binary>`
+/// beside the archive's `bin/reims-ctl`, where it is there.
+pub fn packed_qemu(exe: &Path, binary: &str) -> Option<PathBuf> {
+    let root = exe.parent()?.parent()?;
+    Some(root.join("qemu").join("bin").join(binary)).filter(|p| p.is_file())
+}
+
+/// [`packed_qemu`] of the running reims-ctl, for `profile`.
+fn packed_qemu_here(profile: Profile) -> Option<PathBuf> {
+    packed_qemu(&std::env::current_exe().ok()?, profile.qemu_binary())
+}
+
+/// The file an operating system's package adds at the root of the tree it installs, the release
+/// archive's (`bin/reims-ctl` beside `qemu/`), where that system's updates replace reims-ctl and
+/// its QEMU.
+pub const PACKAGED_FILE: &str = "packaged.toml";
+
+/// What [`PACKAGED_FILE`] holds: the update command, and nothing else, which it refuses.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Packaged {
+    /// The command that updates the system's packages, reims-ctl's among them, as a person runs
+    /// it: `sudo pacman -Syu`.
+    pub update: String,
+}
+
+impl Packaged {
+    /// What `update` says in place of an update.
+    pub fn note(&self) -> String {
+        format!(
+            "reims-ctl and its QEMU are packages of this system, whose updates replace them: run \
+             {} to update them",
+            self.update
+        )
+    }
+}
+
+/// The [`PACKAGED_FILE`] of the tree the reims-ctl at `exe` runs from, beside its `bin/`; None
+/// where there is none. An error where it is there and can't be read as one: an update of the
+/// reims-ctl's own would then replace a system's package.
+pub fn packaged(exe: &Path) -> Result<Option<Packaged>> {
+    let Some(root) = exe.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let file = root.join(PACKAGED_FILE);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("parse {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
+/// [`packaged`] of the running reims-ctl; None where its path can't be read.
+pub fn packaged_here() -> Result<Option<Packaged>> {
+    match std::env::current_exe() {
+        Ok(exe) => packaged(&exe),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The QEMU binary for `profile`, or where it would be, for printing a command.
@@ -315,6 +402,92 @@ pub fn qemu_version(qemu: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reims-ctl unpacked from a release archive finds the archive's QEMU, `qemu/bin` beside its
+    /// `bin`.
+    #[test]
+    fn an_unpacked_archive_s_qemu_is_found() {
+        let env = crate::testenv::Env::new("packed-qemu");
+        let root = env.root.join("reims-vgpu-2026-12-05.c5bc54c-linux-x86_64");
+        let exe = root.join("bin").join("reims-ctl");
+        let qemu = root.join("qemu").join("bin");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&qemu).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        for binary in ["qemu-system-x86_64", "qemu-system-aarch64.exe"] {
+            assert_eq!(packed_qemu(&exe, binary), None, "{binary} is not there yet");
+            std::fs::write(qemu.join(binary), "").unwrap();
+            assert_eq!(packed_qemu(&exe, binary), Some(qemu.join(binary)));
+        }
+    }
+
+    /// An install's reims-ctl, in cargo's bin, finds no archive's QEMU: its QEMU is the data
+    /// directory's `qemu/current`, which is no `qemu/bin` beside cargo's bin.
+    #[test]
+    fn an_install_s_reims_ctl_finds_no_packed_qemu() {
+        let env = crate::testenv::Env::new("installed-qemu");
+        let exe = env.root.join(".cargo").join("bin").join("reims-ctl");
+        let current = env
+            .root
+            .join("data")
+            .join("qemu")
+            .join("current")
+            .join("bin");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(current.join("qemu-system-x86_64"), "").unwrap();
+        assert_eq!(packed_qemu(&exe, "qemu-system-x86_64"), None);
+        // Nor does a binary at the file system's root, which has no directory above its own.
+        assert_eq!(
+            packed_qemu(Path::new("/reims-ctl"), "qemu-system-x86_64"),
+            None
+        );
+        // The tests' own binary, in cargo's target directory, has none beside it either.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(
+            packed_qemu(&me, "qemu-system-x86_64"),
+            None,
+            "{}",
+            me.display()
+        );
+    }
+
+    /// A system's package of the archive's tree says so in packaged.toml at its root, which a
+    /// reims-ctl in its `bin` reads; an install's reims-ctl, in cargo's bin, and one with no
+    /// such file have none; and a file there that is not one, or holds more than the update
+    /// command, is an error, not taken for none.
+    #[test]
+    fn a_system_s_package_is_found_beside_its_tree() {
+        let env = crate::testenv::Env::new("packaged");
+        let root = env.root.join("opt").join("reims-vgpu");
+        let exe = root.join("bin").join("reims-ctl");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(packaged(&exe).unwrap(), None);
+        std::fs::write(
+            root.join(PACKAGED_FILE),
+            "# Reims OS's reims-vgpu package\nupdate = \"sudo pacman -Syu\"\n",
+        )
+        .unwrap();
+        let p = packaged(&exe).unwrap().expect("the package's file");
+        assert_eq!(p.update, "sudo pacman -Syu");
+        assert!(
+            p.note().contains("run sudo pacman -Syu to update them"),
+            "{}",
+            p.note()
+        );
+        for not_one in ["update = 1\n", "update = \"x\"\nqemu = \"/usr/bin/qemu\"\n"] {
+            std::fs::write(root.join(PACKAGED_FILE), not_one).unwrap();
+            let e = packaged(&exe).unwrap_err();
+            assert!(format!("{e:#}").contains(PACKAGED_FILE), "{e:#}");
+        }
+        let cargo = env.root.join(".cargo").join("bin").join("reims-ctl");
+        assert_eq!(packaged(&cargo).unwrap(), None);
+        assert_eq!(packaged(Path::new("/reims-ctl")).unwrap(), None);
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(packaged(&me).unwrap(), None, "{}", me.display());
+    }
 
     /// The shell function `name` of scripts/install-ctl.sh, as the script defines it.
     fn script_function(script: &str, name: &str) -> String {
@@ -1084,6 +1257,30 @@ mod tests {
             note(true, &[], "/c/Users/u/.cargo/bin/reims-ctl.exe", start),
             (format!("{window}  reims-ctl doctor\n"), String::new())
         );
+    }
+
+    /// An install's record names its commit only once its last steps are done: a step that
+    /// fails, as reims-util's cargo install can, leaves the record without it, which `update`
+    /// takes for no current install and so runs the install script again, where a record naming
+    /// it had `update` answer "up to date" over the reims-util the failed step left.
+    #[test]
+    fn an_install_names_its_commit_only_once_its_last_steps_are_done() {
+        let env = crate::testenv::Env::new("install-record-steps");
+        let record = |commit: &str| Install {
+            repo: env.root.join("repo"),
+            commit: commit.into(),
+            qemu: paths::qemu_root().join(format!("20261205-000000-{commit}")),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        record("aaaaaaa").save().unwrap();
+        let failed = record("bbbbbbb").save_around(|| bail!("cargo install failed"));
+        assert!(failed.is_err());
+        let left = Install::load().unwrap().unwrap();
+        assert_eq!(left.commit, "");
+        assert_eq!(left.qemu, record("bbbbbbb").qemu);
+        record("bbbbbbb").save_around(|| Ok(())).unwrap();
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
     }
 
     /// The install's record is in the data directory, beside the QEMU builds it names: an

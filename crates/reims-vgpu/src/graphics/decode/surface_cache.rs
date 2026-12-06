@@ -623,7 +623,6 @@ use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, Co
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceHandle;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, MemoryFor, Texture as _};
 use reims_vgpu_vulkan::core::platform::types::NsRange;
@@ -9098,13 +9097,6 @@ pub(crate) struct InPlaceAsk {
 /// the scroll's begins for 14 to 25 ms each; made outside it, none of the same scroll's begins
 /// took 2 ms or more for its caches (**measured** 2026-11-09, the same guest and host).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    windows,
-    expect(
-        dead_code,
-        reason = "Windows makes no exportable or dma-buf buffer: `make_laid` reads these on Unix"
-    )
-)]
 struct CacheMaker {
     /// Caches of surfaces of two planes are made exportable, for the host's video to import
     /// ([`Caches::set_exportable`]).
@@ -9188,7 +9180,6 @@ impl CacheMaker {
         // In the per-shape form the guest's textures over a video cache are views of its shapes'
         // images, its planes' in its surface where it takes one, and the buffer's memory, exported
         // as the host's video takes it, is made at its first use alone ("Deferred memory").
-        #[cfg(unix)]
         let video_made = |handle| match self.shaped {
             true => device.new_deferred_exportable_buffer_of_length(
                 ON,
@@ -9198,7 +9189,7 @@ impl CacheMaker {
                 handle,
             ),
             false => match handle {
-                SurfaceHandle::OpaqueFd => {
+                SurfaceHandle::Opaque => {
                     device.new_exportable_buffer_of_length(ON, length, STORAGE_PRIVATE, aligned)
                 }
                 SurfaceHandle::DmaBuf => device.new_dma_buf_buffer_of_length_padding_unobserved(
@@ -9209,9 +9200,8 @@ impl CacheMaker {
                 ),
             },
         };
-        #[cfg(unix)]
         if self.exportable && two_planes {
-            let made = video_made(SurfaceHandle::OpaqueFd)?;
+            let made = video_made(SurfaceHandle::Opaque)?;
             if let Some(cache) = made {
                 counts.exportable = true;
                 counts.aligned = aligned.is_some();
@@ -9219,7 +9209,6 @@ impl CacheMaker {
             }
             counts.unexportable = true;
         }
-        #[cfg(unix)]
         if self.dma_buf && two_planes {
             let made = video_made(SurfaceHandle::DmaBuf)?;
             if let Some(cache) = made {

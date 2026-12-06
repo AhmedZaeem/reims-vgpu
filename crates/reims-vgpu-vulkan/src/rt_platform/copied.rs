@@ -38,7 +38,8 @@
 //!   buffer, which writes all of it; a copy between a buffer and a texture of a combined depth
 //!   and stencil format with no option, which names neither aspect's bytes; a range apart from
 //!   [`MAX_RANGES`] others; and an escaped copy (below). A copy of pages whose GPU writes are
-//!   dropped is written whole at each commit that uses it whatever its uses reach ("Writes
+//!   dropped is written whole, whatever its uses reach, at a commit whose uses can write it, at
+//!   each sync while such a command buffer is in flight and at the first after ("Writes
 //!   dropped"), and one of unchanging pages whole again at each completion ("Unchanging pages").
 //! - **Named to a device copy** ([`modified`]): a Managed buffer over a copy, on a GPU with memory
 //!   of its own, has a device copy of rt's, which rt fills from the copy with the ranges
@@ -88,7 +89,8 @@
 //!   submits it, and flushes then invalidates what it may write before its completed handlers run
 //!   (rt's README, "Shared memory's coherence"), which covers a copy the command buffer binds or
 //!   declares, an escaped copy among them ("Declared to rt"). A copy of pages whose GPU writes
-//!   are dropped is written whole instead ("Writes dropped").
+//!   are dropped has no base: the chunks its uses reach are written from the pages as they are
+//!   instead, or the whole of it ("Writes dropped").
 //! - **Merged back at the completions of the command buffers that can write it** ([`merging`],
 //!   the first of the command buffer's completed handlers, so before core's and before a waiter
 //!   returns): every byte of the copy in a chunk the work can write that differs from the base
@@ -112,13 +114,17 @@
 //!   where not all of a word's bytes change.
 //! - **Writes dropped** where the copy is of pages whose GPU writes Metal drops ([`Kind::Drops`]:
 //!   pages their process maps read-only, `super::buffer`'s docs, "Read-only memory"): nothing is
-//!   ever written into the pages, and each commit that uses the copy writes the whole of the pages
-//!   into it, with no base and no compare, so the CPU and the command buffers committed after a
+//!   ever written into the pages, and the copy has no base. A commit whose uses can write the copy
+//!   writes the whole of the pages into it, and so does each sync of it while a command buffer with
+//!   such a use is in flight, from that command buffer's commit to its completion, and the first
+//!   sync after the last of them completed. Any other sync writes each chunk its uses reach from
+//!   the pages as they are, with no compare; a chunk it does not reach keeps what an earlier sync
+//!   wrote until a commit that reaches it. So the CPU and the command buffers committed after a
 //!   write read the pages' bytes, as the M3 Max, the 5300M and the UHD 630 answer
-//!   (docs/graphics-kext/dgpu-oracle.md, Q38). A completion does nothing with such a copy.
-//!   Within a command buffer, and between command buffers in flight at once, a read after the
-//!   GPU's write sees the write until the next commit that uses the copy, which writes over it,
-//!   that of work still in flight among it.
+//!   (docs/graphics-kext/dgpu-oracle.md, Q38). A completion writes nothing of such a copy. Within a
+//!   command buffer, and between command buffers in flight at once, a read after the GPU's write
+//!   sees the write until the next commit that uses the copy, which writes over it, that of work
+//!   still in flight among it.
 //! - **Unchanging pages** ([`Kind::Unchanging`]): a copy of pages whose GPU writes are dropped
 //!   that no one writes while the block lives, a file's own on a volume mounted read-only,
 //!   anonymous memory with a copy pending, or anonymous memory its process's mapping alone holds
@@ -142,8 +148,8 @@
 //! into a copy whose writes are dropped ([`STORE_OUTS_CODE`]), and the nanoseconds the syncs took
 //! ([`SYNC_NS_CODE`]); by kind ([`COMMITS_CODES`], [`BYTES_CODES`], [`NS_CODES`]), the commits that
 //! use a copy, the bytes the syncs went through (the writable copies' compared, the read-only
-//! ones' written whole, the unchanging ones' written again), and their nanoseconds; the commits
-//! and bytes of the read-only copies by the guest's why ([`WHY_COMMITS_CODES`],
+//! ones' written, the unchanging ones' written again), and their nanoseconds; the commits and
+//! bytes of the read-only copies by the guest's why ([`WHY_COMMITS_CODES`],
 //! [`WHY_BYTES_CODES`], `crate::core::platform::values::pages_why`); and as each copy of pages
 //! whose writes are dropped is made, its KiB, by whether the pages are unchanging and how their
 //! process maps them ([`UNCHANGING_KIB_CODE`], [`UNCHANGING_COW_KIB_CODE`],
@@ -189,7 +195,8 @@ pub const RESTORED_BYTES_CODE: &str = "rt-copied-restored-bytes";
 
 /// The codes whose counts are the commits that use a copy, by kind ([`kind_at`]): of pages whose
 /// GPU writes reach them, which the commit compares; of read-only pages that may change, which it
-/// writes whole; of unchanging pages, which it leaves as they are ([`copy_in`]).
+/// writes, the chunks its uses reach or the whole ("Writes dropped"); of unchanging pages, which
+/// it leaves as they are ([`copy_in`]).
 pub const COMMITS_CODES: [&str; KINDS] = [
     "rt-copied-writable-commits",
     "rt-copied-read-only-commits",
@@ -198,7 +205,7 @@ pub const COMMITS_CODES: [&str; KINDS] = [
 
 /// The codes whose counts are the bytes the syncs went through, by kind ([`kind_at`]): those of
 /// the copies of pages whose GPU writes reach them that the commits and completions compared,
-/// those of the read-only copies the commits wrote whole, and those of unchanging pages the
+/// those of the read-only copies the commits wrote, and those of unchanging pages the
 /// completions wrote again ([`RESTORED_BYTES_CODE`]).
 pub const BYTES_CODES: [&str; KINDS] = [
     "rt-copied-writable-compared-bytes",
@@ -214,8 +221,8 @@ pub const NS_CODES: [&str; KINDS] = [
     "rt-copied-unchanging-sync-ns",
 ];
 
-/// The codes whose counts are the commits that write a copy of read-only pages whole, by the
-/// guest's why the pages are not unchanging (the index,
+/// The codes whose counts are the commits that sync a copy of read-only pages ("Writes dropped"),
+/// by the guest's why the pages are not unchanging (the index,
 /// `crate::core::platform::values::pages_why`).
 pub const WHY_COMMITS_CODES: [&str; WHYS] = [
     "rt-copied-read-only-why-0-commits",
@@ -236,8 +243,8 @@ pub const WHY_COMMITS_CODES: [&str; WHYS] = [
     "rt-copied-read-only-why-15-commits",
 ];
 
-/// The codes whose counts are the bytes of copies of read-only pages the commits wrote whole, by
-/// the guest's why ([`WHY_COMMITS_CODES`]).
+/// The codes whose counts are the bytes of copies of read-only pages the commits wrote, by the
+/// guest's why ([`WHY_COMMITS_CODES`]).
 pub const WHY_BYTES_CODES: [&str; WHYS] = [
     "rt-copied-read-only-why-0-bytes",
     "rt-copied-read-only-why-1-bytes",
@@ -328,8 +335,8 @@ pub(super) enum Kind {
     /// The CPU's writes are copied in at the commits, and the GPU's merged back at the
     /// completions ("Copied in", "Merged back").
     Merges,
-    /// The whole of the pages is written into the copy at each commit that uses it, which drops
-    /// the GPU's writes ("Writes dropped").
+    /// The pages are written into the copy at the commits that use it, whole after a use that can
+    /// write it, which drops the GPU's writes ("Writes dropped").
     Drops,
     /// The pages never change, and the GPU's writes are dropped at the completions ("Unchanging
     /// pages"); `copy_on_write` where their process maps them private and copy-on-write.
@@ -373,8 +380,8 @@ struct Tally {
     /// By kind ([`kind_at`]): whether a copy of it was synced, the bytes the syncs went through,
     /// and their nanoseconds.
     kinds: [(bool, u64, u64); KINDS],
-    /// The copies of read-only pages written whole, by the guest's why: whether one was, and
-    /// their bytes.
+    /// The copies of read-only pages synced, by the guest's why: whether one was, and the bytes
+    /// the syncs went through.
     whys: [(bool, u64); WHYS],
 }
 
@@ -800,7 +807,7 @@ pub(super) fn declare(
 /// Whether the completion of the command buffer that uses `copies` has one to sync
 /// ([`merging`]): a use that can write a copy whose GPU writes reach its pages, which it merges
 /// back, or one of unchanging pages, which it writes again. A copy of other read-only pages is
-/// written whole at each commit instead ("Writes dropped").
+/// synced at the commits instead ("Writes dropped").
 pub(super) fn writes(copies: &[CopyUse]) -> bool {
     copies
         .iter()
@@ -828,25 +835,72 @@ pub(super) fn store_outs(sel: &'static str, mut blocks: impl Iterator<Item = rt:
 static STORE_OUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Writes into each of `copies`, those a command buffer uses, the bytes the CPU changed in its
-/// pages since they last agreed, the whole of them for one of read-only pages that may change
-/// (the module's docs), and counts them: at its commit, before rt is handed it. Nothing where it
-/// uses none.
+/// pages since they last agreed, or, into a copy of pages whose GPU writes are dropped, the chunks
+/// its uses reach or the whole of the pages ("Writes dropped"), and counts them: at its commit,
+/// before rt is handed it. Nothing where it uses none.
 pub(super) fn copy_in(copies: &[CopyUse]) {
     if copies.is_empty() {
+        return;
+    }
+    if copies
+        .iter()
+        .all(|u| matches!(u.copied.kind, Kind::Unchanging { .. }))
+    {
+        crate::answer::count_kind(
+            COMMITS_CODES[kind_at(Kind::Unchanging {
+                copy_on_write: false,
+            })],
+        );
         return;
     }
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
     let mut tally = Tally::default();
     for u in copies {
+        if matches!(u.copied.kind, Kind::Unchanging { .. }) {
+            tally.kinds[kind_at(u.copied.kind)].0 = true;
+            continue;
+        }
         let at = clock.now_mono();
         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
         // would see those bytes as CPU writes made during the submission.
         let chunks = u.reads.chunks(&u.writes, u.copied.len);
-        tally.note(&u.copied, u.copied.copy_in(chunks), (&clock, at));
+        tally.note(
+            &u.copied,
+            u.copied.copy_in_use(chunks, !u.writes.is_empty()),
+            (&clock, at),
+        );
     }
     tally.count(true);
     synced(IN_BYTES_CODE, tally.written, &clock, began);
+}
+
+/// Tracks writing commits in flight over [`Kind::Drops`] copies so their `writers_in_flight` count
+/// is always released when the command buffer completes or is dropped on a refused commit.
+struct InFlightDrops(Vec<Arc<Copied>>);
+
+impl InFlightDrops {
+    fn new(copies: &[CopyUse]) -> InFlightDrops {
+        let tracked: Vec<Arc<Copied>> = copies
+            .iter()
+            .filter(|u| !u.writes.is_empty() && u.copied.kind == Kind::Drops)
+            .map(|u| {
+                u.copied.writers_in_flight.fetch_add(1, Ordering::AcqRel);
+                u.copied.gpu_dirty.store(true, Ordering::Release);
+                Arc::clone(&u.copied)
+            })
+            .collect();
+        InFlightDrops(tracked)
+    }
+}
+
+impl Drop for InFlightDrops {
+    fn drop(&mut self) {
+        for copied in &self.0 {
+            copied.gpu_dirty.store(true, Ordering::Release);
+            copied.writers_in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// A Managed buffer at `offset` in `copied`'s block, of which rt keeps a device copy, named
@@ -888,9 +942,14 @@ pub(super) fn merging(
     flights: Arc<super::fault::Flights>,
     resets: u64,
 ) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
+    if copies.is_empty() {
+        return None;
+    }
+    let tracked = InFlightDrops::new(copies);
     let copies = copies.to_vec();
-    (!copies.is_empty()).then_some(move |_: &rt::CommandBuffer| {
+    Some(move |_: &rt::CommandBuffer| {
         merge_back(&copies, flights.resets() != resets);
+        drop(tracked);
     })
 }
 
@@ -969,6 +1028,12 @@ pub struct Copied {
     block: Option<rt::Block>,
     /// What runs as the copy goes, after it stopped syncing ([`import`]'s `release`).
     release: Mutex<Option<NoCopyDeallocator>>,
+    /// For [`Kind::Drops`]: whether a command buffer whose uses can write the copy was committed
+    /// since the copy was last written whole with none in flight ([`Self::copy_drops`]).
+    gpu_dirty: AtomicBool,
+    /// For [`Kind::Drops`]: how many committed command buffers with a writing use are still in
+    /// flight over this copy.
+    writers_in_flight: AtomicUsize,
 }
 
 // SAFETY: the pointers are to the pages, which stay mapped until the copy's release runs, and to
@@ -1048,16 +1113,20 @@ impl Copied {
             len,
             block,
             release: Mutex::new(None),
+            gpu_dirty: AtomicBool::new(false),
+            writers_in_flight: AtomicUsize::new(0),
         })
     }
 
-    /// Writes into the copy the bytes of the pages that differ from the base, and the base takes
-    /// them: the bytes written. The whole of the pages for a copy of read-only pages that may
-    /// change ("Writes dropped"); nothing for one of unchanging pages ("Unchanging pages").
-    fn copy_in(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+    /// Writes into the copy the bytes of the pages that differ from the base in `chunks`, and the
+    /// base takes them: the bytes written and the bytes gone through. Into a copy of pages whose
+    /// GPU writes are dropped, the chunks, or the whole of the pages where a use can write it
+    /// (`writes`; [`Self::copy_drops`]); nothing into one of unchanging pages ("Unchanging
+    /// pages").
+    fn copy_in_use(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
         match self.kind {
             Kind::Merges => {}
-            Kind::Drops => return (self.copy_whole(), self.len.to_u64()),
+            Kind::Drops => return self.copy_drops(chunks, writes),
             Kind::Unchanging { .. } => return (0, 0),
         }
         let mut base = self.base.lock();
@@ -1086,6 +1155,53 @@ impl Copied {
             }
         }
         (written, scanned)
+    }
+
+    /// Syncs a read-only use of `self` over `chunks`.
+    fn copy_in(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+        self.copy_in_use(chunks, false)
+    }
+
+    /// Writes the pages into a copy of them whose GPU writes are dropped ("Writes dropped"), for
+    /// uses that reach `chunks` and can write it where `writes`: the whole of the pages where they
+    /// can write it, where a command buffer whose uses can write it is in flight
+    /// (`writers_in_flight`), or where one was committed since the last whole write made with none
+    /// in flight (`gpu_dirty`); else each chunk of `chunks` as it is, with no compare. The bytes
+    /// written, twice.
+    fn copy_drops(&self, chunks: impl Iterator<Item = Range<usize>>, writes: bool) -> (u64, u64) {
+        let _held = self.base.lock();
+        if writes {
+            self.gpu_dirty.store(true, Ordering::Release);
+            let len = self.copy_whole_locked();
+            return (len, len);
+        }
+        let dirty = self.gpu_dirty.swap(false, Ordering::AcqRel);
+        if dirty || self.writers_in_flight.load(Ordering::Acquire) > 0 {
+            let len = self.copy_whole_locked();
+            if self.writers_in_flight.load(Ordering::Acquire) > 0 {
+                self.gpu_dirty.store(true, Ordering::Release);
+            }
+            return (len, len);
+        }
+        let mut written = 0_u64;
+        for run in chunks {
+            let (at, past) = (run.start * CHUNK, (run.end * CHUNK).min(self.len));
+            if at >= past {
+                continue;
+            }
+            // SAFETY: the run's bytes lie in the pages, readable until the copy goes, and in the
+            // copy's first `len` bytes, its own (`new`'s contract); a raw copy, as memory others
+            // write at any time is read.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.home.as_ptr().add(at),
+                    self.copy.as_ptr().add(at),
+                    past - at,
+                );
+            }
+            written += (past - at).to_u64();
+        }
+        (written, written)
     }
 
     /// Writes into the pages the bytes of the copy that differ from the base where the pages'
@@ -1125,6 +1241,11 @@ impl Copied {
     /// dropped", "Unchanging pages"); the pages are never written: the bytes written.
     fn copy_whole(&self) -> u64 {
         let _held = self.base.lock();
+        self.copy_whole_locked()
+    }
+
+    /// [`Self::copy_whole`] with [`Self::base`] already locked.
+    fn copy_whole_locked(&self) -> u64 {
         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
         // read.
@@ -1442,11 +1563,11 @@ mod tests {
         Ok(())
     }
 
-    /// A copy whose writes are dropped keeps no base and never writes its pages: each commit that
-    /// uses it writes the whole of the pages into it, which puts back every byte the GPU changed,
-    /// a byte both sides changed among them, and takes the CPU's; a completion leaves it as it is,
-    /// a use that can write it among its uses. Each commit is counted, with the bytes it wrote, by
-    /// kind and by the guest's why.
+    /// A copy whose writes are dropped keeps no base and never writes its pages: a commit whose
+    /// use can write it writes the whole of the pages into it, which puts back every byte the GPU
+    /// changed, a byte both sides changed among them, and takes the CPU's, and so does the next
+    /// sync after it; a completion leaves it as it is, a use that can write it among its uses.
+    /// Each commit is counted, with the bytes it went through, by kind and by the guest's why.
     #[test]
     fn a_dropping_copy_takes_its_pages_whole_at_each_commit_and_never_writes_them() {
         let mut pages = chunks(2);
@@ -1679,5 +1800,103 @@ mod tests {
         );
         assert_eq!(bytes(home, len), cpu, "the pages are never written");
         assert_eq!(copied.copy_whole(), len.to_u64());
+    }
+
+    /// A read of a copy whose writes are dropped writes the chunks it reaches from the pages, as
+    /// they are, whether or not they changed, and no others; a later read that reaches the rest
+    /// writes the rest ("Writes dropped").
+    #[test]
+    fn a_read_of_a_dropping_copy_writes_the_chunks_it_reaches_alone() {
+        let mut pages = chunks(4);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("the pages");
+        let len = 4 * CHUNK;
+        // SAFETY: the pages are the test's own, written below only through `home`.
+        unsafe { home.as_ptr().write_bytes(0x11, len) };
+        // SAFETY: the pages live until the test's end, past the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy"));
+        // SAFETY: inside the pages.
+        unsafe { home.as_ptr().write_bytes(0x22, len) };
+        let (chunk, end) = (CHUNK.to_u64(), len.to_u64());
+
+        // A blit's read of the second chunk: that chunk alone takes the CPU's bytes.
+        let used = Used::default();
+        used.add_ranges(&copied, false, 0, std::iter::once(chunk..2 * chunk));
+        copy_in(&used.take());
+        let mut want = vec![0x11; len];
+        want[CHUNK..2 * CHUNK].fill(0x22);
+        assert_eq!(bytes(copied.copy, len), want, "the chunk read alone");
+
+        // A later read of the rest writes the rest.
+        used.add_ranges(&copied, false, 0, [0..chunk, 2 * chunk..end]);
+        let uses = used.take();
+        let rest = uses[0].reads.chunks(&uses[0].writes, len);
+        assert_eq!(copied.copy_in_use(rest, false), (3 * chunk, 3 * chunk));
+        assert_eq!(bytes(copied.copy, len), vec![0x22; len], "the rest");
+
+        // A read of a chunk that did not change writes it all the same, with no compare.
+        let again = std::iter::once(1..2);
+        assert_eq!(copied.copy_in_use(again, false), (chunk, chunk));
+    }
+
+    /// A copy whose writes are dropped is written whole, whatever a read reaches, while a command
+    /// buffer that can write it is in flight, and at the first read after the last such one
+    /// completed, which puts back what the GPU wrote; then each read writes the chunks it reaches
+    /// alone again ("Writes dropped").
+    #[test]
+    fn a_dropping_copy_is_written_whole_while_a_writer_is_in_flight_and_after_it() {
+        let mut pages = chunks(2);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).expect("the pages");
+        let len = 2 * CHUNK;
+        let first = || std::iter::once(0..1);
+        // SAFETY: the pages are the test's own, written below only through `home`.
+        unsafe { home.as_ptr().write_bytes(0x11, len) };
+        // SAFETY: the pages live until the test's end, past the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Drops) }.expect("a copy"));
+        let (chunk, whole) = (CHUNK.to_u64(), len.to_u64());
+        assert_eq!(
+            copied.copy_in_use(first(), false).0,
+            chunk,
+            "the chunk read"
+        );
+
+        // A command buffer that can write it, committed: whole at its commit and at each read
+        // while it is in flight.
+        let used = Used::default();
+        used.add(Some(&copied), true);
+        let uses = used.take();
+        let in_flight = InFlightDrops::new(&uses);
+        assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 1);
+        assert_eq!(
+            copied.copy_in_use(first(), true).0,
+            whole,
+            "whole at its commit"
+        );
+        assert_eq!(
+            copied.copy_in_use(first(), false).0,
+            whole,
+            "whole while in flight"
+        );
+        // Its GPU writes the second chunk, then it completes.
+        // SAFETY: inside the copy.
+        unsafe { copied.copy.as_ptr().add(CHUNK + 16).write(0x99) };
+        drop(in_flight);
+        assert_eq!(copied.writers_in_flight.load(Ordering::Acquire), 0);
+
+        // The first read after it is whole, the GPU's byte put back; the next, its chunk alone.
+        assert_eq!(
+            copied.copy_in_use(first(), false).0,
+            whole,
+            "whole after it"
+        );
+        assert_eq!(
+            bytes(copied.copy, len),
+            vec![0x11; len],
+            "the GPU's byte put back"
+        );
+        assert_eq!(
+            copied.copy_in_use(first(), false).0,
+            chunk,
+            "the chunk read alone again"
+        );
     }
 }
